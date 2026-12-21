@@ -1,0 +1,20 @@
+pub mod config;
+pub mod error;
+pub mod etag;
+pub mod id;
+pub mod resume;
+pub mod routing;
+pub mod schema;
+pub mod scope;
+pub mod secret_guard;
+pub mod supersession;
+pub mod tokens;
+pub mod validate;
+pub mod wikilink;
+
+pub const CONTRACT_VERSION: &str = "1.0.0";
+pub const SCHEMA_VERSION: u32 = 1;
+pub const SESSION_MAX_BYTES: usize = 32_768;
+pub const SESSION_MAX_BODY_BYTES: usize = 24_576;
+pub const SESSION_WARN_BYTES: usize = 16_384;
+pub const MAX_SUPERSESSION_CHAIN: usize = 64;

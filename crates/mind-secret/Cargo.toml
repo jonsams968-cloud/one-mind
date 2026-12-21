@@ -1,0 +1,17 @@
+[package]
+name = "mind-secret"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Zero-exposure secret metadata and SOPS+age SecretBroker for One-Mind (M1 placeholder + M2 foundation)."
+
+[dependencies]
+mind-core = { path = "../mind-core" }
+serde.workspace = true
+serde_yaml.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true

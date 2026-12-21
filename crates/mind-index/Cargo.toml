@@ -1,0 +1,21 @@
+[package]
+name = "mind-index"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Local derived SQLite FTS5 + Wikilinks graph index and incremental file watcher for One-Mind."
+
+[dependencies]
+base64.workspace = true
+mind-core = { path = "../mind-core" }
+notify.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+walkdir.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

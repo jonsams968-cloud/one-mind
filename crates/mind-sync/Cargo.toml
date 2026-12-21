@@ -1,0 +1,15 @@
+[package]
+name = "mind-sync"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Pluggable SyncBackend trait, standard GitBackend, and ArchiveBackend extension point for One-Mind."
+
+[dependencies]
+chrono = { workspace = true, features = ["clock"] }
+mind-core = { path = "../mind-core" }
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
