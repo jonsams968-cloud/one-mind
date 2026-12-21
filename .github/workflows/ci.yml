@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Format, Clippy, Tests & Boundary Guards
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Verify crate dependency boundaries
+        run: |
+          set -euo pipefail
+          CORE_TREE=$(cargo tree -p mind-core)
+          for forbidden in rusqlite notify tokio smol reqwest git2 gix mind-index mind-sync mind-secret mind-cli; do
+            if echo "$CORE_TREE" | grep -q "\\b${forbidden}\\b"; then
+              echo "ERROR: mind-core depends on forbidden crate: $forbidden"
+              exit 1
+            fi
+          done
+          for sibling in mind-sync mind-secret mind-cli; do
+            if cargo tree -p mind-index | grep -q "\\b${sibling}\\b"; then
+              echo "ERROR: mind-index depends on forbidden sibling: $sibling"
+              exit 1
+            fi
+          done
+          for sibling in mind-index mind-secret mind-cli; do
+            if cargo tree -p mind-sync | grep -q "\\b${sibling}\\b"; then
+              echo "ERROR: mind-sync depends on forbidden sibling: $sibling"
+              exit 1
+            fi
+          done
+          for sibling in mind-index mind-sync mind-cli; do
+            if cargo tree -p mind-secret | grep -q "\\b${sibling}\\b"; then
+              echo "ERROR: mind-secret depends on forbidden sibling: $sibling"
+              exit 1
+            fi
+          done
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Build release binary
+        run: |
+          cargo build --release --bin onemind
+          ls -lh target/release/onemind
+          ./target/release/onemind --version

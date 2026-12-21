@@ -1,0 +1,5 @@
+.onemind/
+.obsidian/workspace*.json
+*.tmp
+*.swp
+.DS_Store

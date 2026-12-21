@@ -1,0 +1,5 @@
+/target/
+.onemind/
+*.tmp
+*.swp
+.DS_Store
