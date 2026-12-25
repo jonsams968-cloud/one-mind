@@ -1,6 +1,8 @@
 pub mod config;
+pub mod consolidate;
 pub mod error;
 pub mod etag;
+pub mod governance;
 pub mod id;
 pub mod resume;
 pub mod routing;

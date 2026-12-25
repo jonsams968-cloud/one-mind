@@ -90,6 +90,35 @@ where
     None
 }
 
+/// Validate an encrypted secret YAML file (`secrets/*.enc.yaml`) for pre-commit & write guards.
+/// Rejects:
+/// - Any `AGE-SECRET-KEY-1...` private key anywhere in the file
+/// - Any non-empty plaintext value under `data:` that is NOT SOPS ciphertext `ENC[...]`
+/// - Malformed YAML where `data` is present and not a mapping
+pub fn validate_encrypted_secret_yaml(yaml_str: &str) -> Result<(), &'static str> {
+    if yaml_str.contains("AGE-SECRET-KEY-1") {
+        return Err("age_secret_key");
+    }
+    let val: serde_yaml::Value =
+        serde_yaml::from_str(yaml_str).map_err(|_| "invalid_secret_yaml")?;
+    let Some(map) = val.as_mapping() else {
+        return Err("invalid_secret_yaml");
+    };
+    if let Some(data_val) = map.get(serde_yaml::Value::String("data".into())) {
+        let Some(data_map) = data_val.as_mapping() else {
+            return Err("invalid_secret_data_mapping");
+        };
+        for (_, v) in data_map {
+            match v {
+                serde_yaml::Value::Null => {}
+                serde_yaml::Value::String(s) if s.is_empty() || s.starts_with("ENC[") => {}
+                _ => return Err("plaintext_secret_value"),
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
