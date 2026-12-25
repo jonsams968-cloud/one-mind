@@ -66,3 +66,38 @@ jobs:
           cargo build --release --bin onemind
           ls -lh target/release/onemind
           ./target/release/onemind --version
+
+      - name: Verify real SOPS + age CLI interoperability
+        run: |
+          set -euo pipefail
+          SOPS_VER="v3.9.4"
+          curl -fsSL "https://github.com/getsops/sops/releases/download/${SOPS_VER}/sops-${SOPS_VER}.linux.amd64" -o /tmp/sops
+          chmod +x /tmp/sops
+          /tmp/sops --version
+
+          WORK=$(mktemp -d)
+          ./target/release/onemind --config "$WORK/onemind.toml" --actor ci init "$WORK/vault" --name team --kind team
+          ./target/release/onemind --config "$WORK/onemind.toml" --actor ci secret init --vault team --generate-key "$WORK/age.key"
+          ./target/release/onemind --config "$WORK/onemind.toml" --actor ci secret set --vault team api-key --purpose "CI interop test" --kv API_TOKEN=ci-interop-value-1234567890 --key-file "$WORK/age.key"
+
+          # 1. Real sops CLI decrypts file encrypted by onemind (verifies AES-256-GCM 32B IV, AAD, age armor, and SHA-512 MAC!)
+          DEC=$(SOPS_AGE_KEY_FILE="$WORK/age.key" /tmp/sops -d "$WORK/vault/secrets/api-key.enc.yaml")
+          echo "$DEC" | grep -q "API_TOKEN: ci-interop-value-1234567890"
+
+          # 2. Real sops CLI encrypts a file -> onemind SecretBroker decrypts & redacts it!
+          cat > "$WORK/vault/secrets/from-sops.enc.yaml" <<'EOF'
+          handle: secret://team/from-sops
+          purpose: Encrypted by real sops CLI
+          owner: ci
+          rotated_at: "2026-12-25T12:00:00Z"
+          format: env
+          data:
+            SOPS_TOKEN: real-sops-cli-secret-987654321
+          EOF
+          (cd "$WORK/vault" && /tmp/sops --encrypt --in-place secrets/from-sops.enc.yaml)
+          OUT=$(./target/release/onemind --config "$WORK/onemind.toml" run --secret secret://team/from-sops --key-file "$WORK/age.key" -- sh -c 'test "$SOPS_TOKEN" = "real-sops-cli-secret-987654321" && echo "VAL=$SOPS_TOKEN"')
+          echo "$OUT" | grep -q "VAL=\*\*\*"
+          if echo "$OUT" | grep -q "real-sops-cli-secret"; then
+            echo "ERROR: secret leaked to stdout!"
+            exit 1
+          fi
