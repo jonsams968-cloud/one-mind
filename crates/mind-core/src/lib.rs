@@ -1,5 +1,7 @@
+pub mod a2a;
 pub mod config;
 pub mod consolidate;
+pub mod embedding;
 pub mod error;
 pub mod etag;
 pub mod governance;

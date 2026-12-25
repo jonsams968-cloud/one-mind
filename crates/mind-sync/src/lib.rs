@@ -2,7 +2,11 @@ pub mod archive;
 pub mod git;
 pub mod traits;
 
-pub use archive::{ArchiveBackend, ArchiveError, ArchiveMeta, ArchiveRef};
+pub use archive::{
+    ArchiveBackend, ArchiveError, ArchiveMeta, ArchiveObjectInfo, ArchiveRef, ArchiveVerifyReport,
+    LocalArchiveBackend, S3ArchiveBackend, S3ArchiveConfig, SignedAwsHeaders, aws_canonical_query,
+    aws_uri_encode_component, aws_uri_encode_path, sign_aws_v4,
+};
 pub use git::GitBackend;
 pub use traits::{
     Actor, CommitReport, CommitRequest, ConflictBranch, ConflictInfo, NoneBackend, PullReport,

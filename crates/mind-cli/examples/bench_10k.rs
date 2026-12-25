@@ -141,47 +141,86 @@ fn main() {
     );
     assert_eq!(stats.indexed, total_docs);
 
-    // 4. FTS5 + Frontmatter filter + 1-hop graph (hybrid) benchmark (50 queries)
-    let queries = [
-        ("federated vault", SearchMode::Fts),
-        ("跨模型续跑", SearchMode::Fts),
-        ("optimistic locking", SearchMode::Hybrid),
-        ("联邦治理", SearchMode::Hybrid),
-        ("know-note-05000", SearchMode::Graph),
-    ];
-
-    let mut latencies = Vec::with_capacity(50);
-    for round in 0..10 {
-        for &(q, mode) in &queries {
-            let t0 = Instant::now();
-            let hits = idx
-                .search(&SearchQuery {
-                    query: q.to_string(),
-                    types: Some(vec![DocType::Knowledge]),
-                    project: if round % 2 == 0 {
-                        Some("one-mind".into())
-                    } else {
-                        None
-                    },
-                    statuses: vec![DocStatus::Active],
-                    limit: 20,
-                    offset: 0,
-                    mode,
-                    depth: 1,
-                    snippet: true,
-                })
-                .unwrap();
-            let ms = t0.elapsed().as_secs_f64() * 1000.0;
-            assert!(!hits.is_empty(), "expected hits for query '{q}'");
-            latencies.push(ms);
+    // 4. Separate FTS5, Vector, and RRF Hybrid benchmarks over 10,000 documents
+    let run_mode_bench = |label: &str, queries: &[&str], mode: SearchMode| {
+        let mut latencies = Vec::with_capacity(queries.len() * 10);
+        // Warm up vector cache once for vector/hybrid if applicable
+        let _ = idx.search(&SearchQuery {
+            query: queries[0].to_string(),
+            types: Some(vec![DocType::Knowledge]),
+            project: None,
+            statuses: vec![DocStatus::Active],
+            limit: 20,
+            offset: 0,
+            mode,
+            depth: 1,
+            snippet: true,
+        });
+        for round in 0..10 {
+            for &q in queries {
+                let t0 = Instant::now();
+                let hits = idx
+                    .search(&SearchQuery {
+                        query: q.to_string(),
+                        types: Some(vec![DocType::Knowledge]),
+                        project: if round % 2 == 0 {
+                            Some("one-mind".into())
+                        } else {
+                            None
+                        },
+                        statuses: vec![DocStatus::Active],
+                        limit: 20,
+                        offset: 0,
+                        mode,
+                        depth: 1,
+                        snippet: true,
+                    })
+                    .unwrap();
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                assert!(!hits.is_empty(), "expected hits for query '{q}' ({label})");
+                latencies.push(ms);
+            }
         }
-    }
-    latencies.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    println!(
-        "10k docs FTS5 + filter + 1-hop graph search (50 queries): p50={:.2}ms p95={:.2}ms max={:.2}ms (target p95 < 20ms)",
-        percentile(&latencies, 0.50),
-        percentile(&latencies, 0.95),
-        latencies.last().copied().unwrap_or(0.0)
+        latencies.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "10k docs {label} ({} queries): p50={:.2}ms p95={:.2}ms max={:.2}ms",
+            latencies.len(),
+            percentile(&latencies, 0.50),
+            percentile(&latencies, 0.95),
+            latencies.last().copied().unwrap_or(0.0)
+        );
+    };
+
+    run_mode_bench(
+        "FTS5 + filter (target p95 < 20ms)",
+        &[
+            "federated vault",
+            "跨模型续跑",
+            "optimistic locking",
+            "联邦治理",
+        ],
+        SearchMode::Fts,
+    );
+    run_mode_bench(
+        "Vector semantic search",
+        &[
+            "federated vault",
+            "跨模型续跑",
+            "并发冲突与防覆盖策略",
+            "cross device continuation",
+        ],
+        SearchMode::Vector,
+    );
+    run_mode_bench(
+        "Hybrid RRF (FTS5 + Vector + 1-hop graph)",
+        &[
+            "federated vault",
+            "跨模型续跑",
+            "optimistic locking",
+            "联邦治理",
+            "并发冲突与防覆盖策略",
+        ],
+        SearchMode::Hybrid,
     );
 
     let _ = fs::remove_dir_all(&tmp_dir);

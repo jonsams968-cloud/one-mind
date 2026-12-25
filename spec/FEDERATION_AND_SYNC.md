@@ -501,15 +501,15 @@ SyncCapabilities {
 
 ## 8. 扩展点：冷归档与移动端同步
 
-### 8.1 `ArchiveBackend`（S3/R2 冷归档，M3）
+### 8.1 `ArchiveBackend`（S3/R2 冷归档，M3 已落地）
 
 用于原始全量对话、附件等大对象的冷存，与 Git 真相层解耦：
 
 ```rust
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArchiveRef {
     pub store: String,   // "s3" | "r2" | "local"
-    pub uri: String,     // 例如 s3://bucket/key
+    pub uri: String,     // 例如 s3://bucket/key、r2://bucket/key、file:///...
     pub sha256: String,
     pub bytes: u64,
 }
@@ -526,12 +526,25 @@ pub trait ArchiveBackend: Send + Sync {
     fn put(&self, key: &str, bytes: &[u8], meta: &ArchiveMeta) -> Result<ArchiveRef, ArchiveError>;
     fn get(&self, r: &ArchiveRef) -> Result<Vec<u8>, ArchiveError>;
     fn exists(&self, r: &ArchiveRef) -> Result<bool, ArchiveError>;
+    fn list(&self, prefix: Option<&str>) -> Result<Vec<ArchiveObjectInfo>, ArchiveError>;
+    fn verify(&self, r: &ArchiveRef) -> Result<ArchiveVerifyReport, ArchiveError>;
 }
 ```
 
-- `mind_log_session` 的 `transcript_ref` 只存指针（`store`/`uri`/`sha256`/`bytes`）；归档内容永不同步进 Git。
-- 冷归档失败不影响会话纪要落盘（纪要先成功，归档可重试）。
-- S3 兼容存储（Cloudflare R2 / MinIO / OSS）共用同一实现，仅配置 endpoint/region。
+- `mind_log_session` / `onemind archive put --vault <v> --session-path <rel>` 的 `transcript_ref` 只存指针（`store`/`uri`/`sha256`/`bytes`）；归档内容永不同步进 Git。
+- `get` 与 `verify` 强制校验 SHA-256 与字节长度，发现篡改或损坏时 fail-closed 返回 `ArchiveError::IntegrityMismatch`。
+- 冷归档远端不可达时遵循离线优先不损坏主 Git 仓，支持 `--fallback-local` 暂存本地冷存目录。
+- S3 兼容存储（AWS S3 / Cloudflare R2 / MinIO）共用同一纯 Rust AWS Signature V4 (`AWS4-HMAC-SHA256`) HTTP `PUT`/`GET`/`HEAD`/`ListObjectsV2` 实现；凭据严禁明文写入 `onemind.toml` 或 Git Vault，仅允许通过环境变量名 (`access_key_env` / `secret_key_env`) 或 One-Mind Secret Broker 句柄 (`secret_handle`) 注入。
+
+### 8.3 M3 扩展配置段与 `mind-a2a` 生态联动边界
+
+`onemind.toml` 在完全向后兼容 M1/M2 的前提下新增三个可选配置段（均支持 `#[serde(default)]` 与 `#[serde(deny_unknown_fields)]`）：
+
+- `[embedding]`：`provider` (`"local" | "disabled" | "external"`)、`dimensions` (`32..=2048`，默认 `256`)、`model`、`endpoint`、`rrf_k`（默认 `60`）。
+- `[archive]`：`default_store` (`"local" | "s3" | "r2"`)、`local_dir`、`endpoint`、`region`、`bucket`、`prefix`、`path_style`、`access_key_env`、`secret_key_env`、`session_token_env`、`secret_handle`。
+- `[a2a]`：`a2a_node_bin`、`state_dir`、`require_approval_for`（句柄 glob 策略）、`trusted_keys_file`、`[[a2a.trusted_keys]]`、`audit_log_path`。
+
+`mind-a2a` 作为平级适配 Crate 接入 Workspace：仅依赖 `mind-core`，与 `mind-index` / `mind-sync` / `mind-secret` 互不依赖，由唯一组合根 `mind-cli` 编排；保持 One-Mind 完全可独立运行，不强依赖 `a2a-node`。
 
 ### 8.2 移动端同步适配器（预留，M3）
 
@@ -685,4 +698,5 @@ flowchart TB
 
 | 版本 | 日期 | 变更 |
 | --- | --- | --- |
-| 1.0.0-draft | 2026-12-21 | 首版 M0 冻结候选：`onemind.toml` 全字段、路由算法、Scope 评估、冲突优先级、`SyncBackend`/`GitBackend`/`ArchiveBackend`、5 Crate 边界、错误码与 M1 验收清单 |
+| `1.0.0-draft` | 2026-12-21 | 首版 M0 冻结候选：`onemind.toml` 全字段、路由算法、Scope 评估、冲突优先级、`SyncBackend`/`GitBackend`/`ArchiveBackend`、5 Crate 边界、错误码与 M1 验收清单 |
+| `1.1.0-m3` | 2026-12-25 | M3 落地：`[embedding]`/`[archive]`/`[a2a]` 可选配置段、纯本地 `Embedder` + RRF 混合检索、`LocalArchiveBackend` 与纯 Rust AWS SigV4 `S3ArchiveBackend`、平级解耦 Crate `mind-a2a` 依赖边界 |

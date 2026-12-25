@@ -33,27 +33,33 @@ jobs:
         run: |
           set -euo pipefail
           CORE_TREE=$(cargo tree -p mind-core)
-          for forbidden in rusqlite notify tokio smol reqwest git2 gix mind-index mind-sync mind-secret mind-cli; do
+          for forbidden in rusqlite notify tokio smol reqwest git2 gix rustls ed25519-dalek mind-index mind-sync mind-secret mind-a2a mind-cli; do
             if echo "$CORE_TREE" | grep -q "\\b${forbidden}\\b"; then
               echo "ERROR: mind-core depends on forbidden crate: $forbidden"
               exit 1
             fi
           done
-          for sibling in mind-sync mind-secret mind-cli; do
+          for sibling in mind-sync mind-secret mind-a2a mind-cli; do
             if cargo tree -p mind-index | grep -q "\\b${sibling}\\b"; then
               echo "ERROR: mind-index depends on forbidden sibling: $sibling"
               exit 1
             fi
           done
-          for sibling in mind-index mind-secret mind-cli; do
+          for sibling in mind-index mind-secret mind-a2a mind-cli; do
             if cargo tree -p mind-sync | grep -q "\\b${sibling}\\b"; then
               echo "ERROR: mind-sync depends on forbidden sibling: $sibling"
               exit 1
             fi
           done
-          for sibling in mind-index mind-sync mind-cli; do
+          for sibling in mind-index mind-sync mind-a2a mind-cli; do
             if cargo tree -p mind-secret | grep -q "\\b${sibling}\\b"; then
               echo "ERROR: mind-secret depends on forbidden sibling: $sibling"
+              exit 1
+            fi
+          done
+          for sibling in mind-index mind-sync mind-secret mind-cli; do
+            if cargo tree -p mind-a2a | grep -q "\\b${sibling}\\b"; then
+              echo "ERROR: mind-a2a depends on forbidden sibling: $sibling"
               exit 1
             fi
           done

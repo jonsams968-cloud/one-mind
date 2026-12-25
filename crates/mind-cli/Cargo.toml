@@ -14,6 +14,7 @@ path = "src/main.rs"
 chrono = { workspace = true, features = ["clock"] }
 clap.workspace = true
 fs2.workspace = true
+mind-a2a = { path = "../mind-a2a" }
 mind-core = { path = "../mind-core" }
 mind-index = { path = "../mind-index" }
 mind-secret = { path = "../mind-secret" }

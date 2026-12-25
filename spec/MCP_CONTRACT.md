@@ -419,7 +419,7 @@
     },
     "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 },
     "cursor": { "type": "string", "minLength": 1, "maxLength": 512 },
-    "mode": { "type": "string", "enum": ["fts", "graph", "hybrid"], "default": "fts" },
+    "mode": { "type": "string", "enum": ["fts", "graph", "vector", "hybrid"], "default": "fts" },
     "depth": { "type": "integer", "minimum": 1, "maximum": 2, "default": 1 },
     "snippet": { "type": "boolean", "default": true }
   }
@@ -430,13 +430,14 @@
 
 - `fts`：`query` 为 FTS5 MATCH 子集语法（词项、`"短语"`、`OR`、`NOT`、前缀 `term*`）；非法语法 → `E_INVALID_ARGUMENT`（`details.reason: "fts_syntax"`）。按 BM25 排序。
 - `graph`：`query` 为 `id` 或 Vault 相对路径，返回该节点 `depth` 跳内的邻居（出链 + 入链），按距离与 `updated_at` 排序；目标不存在 → `E_NOT_FOUND`。
-- `hybrid`（M1）：`fts` 结果 + 对命中文档的 1-hop 图邻居（去重后按 `score` 降序）；向量检索为 M3 预留，不在当前枚举内。
+- `vector`（M3）：使用可插拔本地轻量语义嵌入（`Embedder` Trait，内嵌于 `.onemind/index.db` `doc_vectors` 表）计算余弦相似度排序，支持中英文跨语种及同义词召回；`private/**` 与 `secrets/**` 零索引零召回。
+- `hybrid`（M3 RRF）：通过 **Reciprocal Rank Fusion（RRF）** 融合 FTS5 BM25 排名 + 本地向量余弦排名 + 1-hop `[[Wikilinks]]` 图谱邻居排名（去重并按联邦优先级裁决后降序返回）。
 
 **返回 `data`**：
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `results` | array | 元素：`{id, type, vault, path, title, project, status, snippet, score, updated_at, etag, matched_by: "fts"|"graph"|"hybrid"}` |
+| `results` | array | 元素：`{id, type, vault, path, title, project, status, snippet, score, updated_at, etag, matched_by: "fts"|"graph"|"vector"|"hybrid"}` |
 | `next_cursor` | string \| null | 下一页游标；无更多为 `null` |
 | `total_estimate` | integer | 去重后估计总数 |
 | `took_ms` | integer | 检索耗时（不含首次索引重建） |

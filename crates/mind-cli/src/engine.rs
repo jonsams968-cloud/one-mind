@@ -5,6 +5,7 @@ use crate::fs_util::{
 use crate::mcp_schema::validate_tool_args;
 use chrono::Utc;
 use mind_core::config::{OneMindConfig, VaultConfig, VaultKind};
+use mind_core::embedding::{Embedder, LocalSemanticEmbedder};
 use mind_core::error::{ErrorCode, MindError, WarningCode};
 use mind_core::etag::{compute_etag, sha256_hex};
 use mind_core::governance::build_proposal_info;
@@ -187,14 +188,31 @@ impl OneMindEngine {
         }
     }
 
+    fn build_embedder(&self) -> Option<Arc<dyn Embedder>> {
+        match self.config.embedding.provider.as_str() {
+            "disabled" => None,
+            _ => {
+                let emb = LocalSemanticEmbedder::new(self.config.embedding.dimensions)
+                    .with_model_id(format!(
+                        "{}-{}d",
+                        self.config.embedding.model, self.config.embedding.dimensions
+                    ));
+                Some(Arc::new(emb))
+            }
+        }
+    }
+
     /// Lazily open and incrementally sync the SQLite index for `vault_name`.
     pub fn ensure_index(&mut self, vault_name: &str) -> Result<&mut VaultIndex, MindError> {
         let vault_path = self.get_vault(vault_name)?.path.clone();
         let auto_reindex = self.config.general.auto_reindex;
         let mounted = self.mounted_vault_names();
+        let embedder = self.build_embedder();
+        let rrf_k = self.config.embedding.rrf_k as f64;
 
         if !self.indexes.contains_key(vault_name) {
-            let mut idx = VaultIndex::open(vault_name, &vault_path, mounted)?;
+            let mut idx =
+                VaultIndex::open_with_embedder(vault_name, &vault_path, mounted, embedder, rrf_k)?;
             if auto_reindex {
                 let _ = idx.sync_incremental()?;
             }
@@ -203,7 +221,13 @@ impl OneMindEngine {
             if let Some(idx) = self.indexes.get_mut(vault_name) {
                 // If index.db was deleted externally, reopen and rebuild
                 if !idx.db_path().is_file() {
-                    let mut fresh = VaultIndex::open(vault_name, &vault_path, mounted)?;
+                    let mut fresh = VaultIndex::open_with_embedder(
+                        vault_name,
+                        &vault_path,
+                        mounted,
+                        embedder,
+                        rrf_k,
+                    )?;
                     fresh.rebuild_all()?;
                     self.indexes.insert(vault_name.to_string(), fresh);
                 } else {
@@ -695,6 +719,7 @@ impl OneMindEngine {
             .unwrap_or(true);
         let mode = match args.get("mode").and_then(|v| v.as_str()).unwrap_or("fts") {
             "graph" => SearchMode::Graph,
+            "vector" => SearchMode::Vector,
             "hybrid" => SearchMode::Hybrid,
             _ => SearchMode::Fts,
         };
@@ -2415,6 +2440,9 @@ pub fn mount_vault_in_config(
             sync: Default::default(),
             vaults: Vec::new(),
             routing: Default::default(),
+            embedding: Default::default(),
+            archive: Default::default(),
+            a2a: Default::default(),
         }
     };
 

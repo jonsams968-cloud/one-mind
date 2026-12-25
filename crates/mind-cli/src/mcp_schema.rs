@@ -62,8 +62,8 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "mind_search",
-            "title": "Federated FTS5 & Graph Search",
-            "description": "Search across mounted vaults using SQLite FTS5, Wikilinks graph traversal, or hybrid mode.",
+            "title": "Federated FTS5, Vector & Graph Search",
+            "description": "Search across mounted vaults using SQLite FTS5, local semantic vector embeddings, Wikilinks graph traversal, or RRF hybrid mode.",
             "inputSchema": {
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
                 "type": "object",
@@ -84,7 +84,7 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                     },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 },
                     "cursor": { "type": "string", "minLength": 1, "maxLength": 512 },
-                    "mode": { "type": "string", "enum": ["fts", "graph", "hybrid"], "default": "fts" },
+                    "mode": { "type": "string", "enum": ["fts", "graph", "vector", "hybrid"], "default": "fts" },
                     "depth": { "type": "integer", "minimum": 1, "maximum": 2, "default": 1 },
                     "snippet": { "type": "boolean", "default": true }
                 }
@@ -612,7 +612,7 @@ pub fn validate_tool_args(tool: &str, args: &Value) -> Result<(), MindError> {
                 let s = m
                     .as_str()
                     .ok_or_else(|| invalid_arg("mode must be string", "mode"))?;
-                if !matches!(s, "fts" | "graph" | "hybrid") {
+                if !matches!(s, "fts" | "graph" | "vector" | "hybrid") {
                     return Err(invalid_arg("invalid search mode", "mode"));
                 }
             }
