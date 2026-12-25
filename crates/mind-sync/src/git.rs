@@ -3,7 +3,9 @@ use crate::traits::{
     SyncBackend, SyncCapabilities, SyncError, SyncState, SyncStatus,
 };
 use chrono::Utc;
-use mind_core::scope::normalize_rel_path;
+use mind_core::scope::{is_secret_path, normalize_rel_path};
+use mind_core::secret_guard::{detect_plaintext_secret, validate_encrypted_secret_yaml};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -192,6 +194,80 @@ impl GitBackend {
             req.op_id
         )
     }
+
+    /// Pre-commit fail-closed secret scanner (MCP_CONTRACT §6.1 / §6.2).
+    /// Scans every path before staging/committing:
+    /// - `secrets/**` or `*.enc.yaml`: every non-empty `data` value MUST be `ENC[...]` and zero `AGE-SECRET-KEY-1...`.
+    /// - Any other text file: MUST NOT match any plaintext secret pattern.
+    pub fn scan_paths_for_secrets(
+        repo_root: &Path,
+        norm_paths: &[String],
+    ) -> Result<(), SyncError> {
+        for rel in norm_paths {
+            let abs = repo_root.join(rel);
+            if !abs.is_file() {
+                continue;
+            }
+            let Ok(content) = fs::read_to_string(&abs) else {
+                // Binary file: skip text regex scan
+                continue;
+            };
+            if is_secret_path(rel) {
+                if let Err(rule) = validate_encrypted_secret_yaml(&content) {
+                    return Err(SyncError::SecretGuardBlocked {
+                        path: rel.clone(),
+                        rule: rule.to_string(),
+                        is_secret_file: true,
+                    });
+                }
+            } else if let Some(rule) = detect_plaintext_secret(&content) {
+                return Err(SyncError::SecretGuardBlocked {
+                    path: rel.clone(),
+                    rule: rule.to_string(),
+                    is_secret_file: false,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// List currently staged (added/copied/modified) Vault-relative paths for pre-commit guard hooks.
+    pub fn staged_files(&self, path: &Path) -> Result<Vec<String>, SyncError> {
+        self.ensure_repo(path)?;
+        let out = self.run_git(
+            path,
+            &["diff", "--cached", "--name-only", "--diff-filter=ACM"],
+        )?;
+        if !out.status.success() {
+            return Err(SyncError::Io(std::io::Error::other(
+                String::from_utf8_lossy(&out.stderr).to_string(),
+            )));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(String::from)
+            .collect())
+    }
+
+    /// Install a lightweight `.git/hooks/pre-commit` hook that invokes `onemind secret guard --staged`.
+    pub fn install_pre_commit_hook(&self, path: &Path) -> Result<PathBuf, SyncError> {
+        self.ensure_repo(path)?;
+        let hooks_dir = path.join(".git/hooks");
+        fs::create_dir_all(&hooks_dir)?;
+        let hook_path = hooks_dir.join("pre-commit");
+        let script = "#!/usr/bin/env sh\n# Installed by One-Mind M2 secret guard (fail-closed on plaintext credentials)\nset -e\nif command -v onemind >/dev/null 2>&1; then\n  exec onemind secret guard --staged\nfi\n";
+        fs::write(&hook_path, script)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&hook_path)?.permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&hook_path, perms)?;
+        }
+        Ok(hook_path)
+    }
 }
 
 impl SyncBackend for GitBackend {
@@ -322,6 +398,9 @@ impl SyncBackend for GitBackend {
     fn commit(&self, ctx: &RepoCtx, req: &CommitRequest) -> Result<CommitReport, SyncError> {
         self.ensure_repo(&ctx.path)?;
         let norm_paths = Self::validate_rel_paths(&req.paths)?;
+
+        // Fail-closed pre-commit secret guard BEFORE staging anything!
+        Self::scan_paths_for_secrets(&ctx.path, &norm_paths)?;
 
         // Stage ONLY req.paths — never `git add -A`
         let mut add_args: Vec<&str> = Vec::with_capacity(norm_paths.len() + 2);
@@ -469,6 +548,7 @@ impl SyncBackend for GitBackend {
     ) -> Result<ConflictBranch, SyncError> {
         self.ensure_repo(&ctx.path)?;
         let norm_paths = Self::validate_rel_paths(&req.paths)?;
+        Self::scan_paths_for_secrets(&ctx.path, &norm_paths)?;
 
         // Ensure unique proposal branch name if already exists
         let mut branch_name = branch.to_string();
@@ -689,5 +769,55 @@ mod tests {
         assert!(prop.pushed);
         assert_eq!(backend.rev_parse(&w1, "HEAD").unwrap(), main_before);
         assert!(!w1.join("prop.md").exists());
+
+        // Pre-commit secret guard blocks plaintext credentials in Markdown AND plaintext values in secrets/*.enc.yaml
+        fs::write(
+            w1.join("leak.md"),
+            format!("token = ghp_{}\n", "z".repeat(36)),
+        )
+        .unwrap();
+        let err_md = backend
+            .commit(
+                &ctx1,
+                &CommitRequest {
+                    paths: vec![PathBuf::from("leak.md")],
+                    message: "should fail".into(),
+                    op_id: "op-6".into(),
+                    actor: ctx1.actor.clone(),
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err_md,
+            SyncError::SecretGuardBlocked {
+                is_secret_file: false,
+                ..
+            }
+        ));
+
+        fs::create_dir_all(w1.join("secrets")).unwrap();
+        fs::write(
+            w1.join("secrets/bad.enc.yaml"),
+            "handle: secret://team/bad\npurpose: bad\nowner: dick\nrotated_at: \"2026-12-25T00:00:00Z\"\nformat: env\ndata:\n  API_KEY: raw_plaintext_oops\n",
+        )
+        .unwrap();
+        let err_sec = backend
+            .commit(
+                &ctx1,
+                &CommitRequest {
+                    paths: vec![PathBuf::from("secrets/bad.enc.yaml")],
+                    message: "should fail".into(),
+                    op_id: "op-7".into(),
+                    actor: ctx1.actor.clone(),
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err_sec,
+            SyncError::SecretGuardBlocked {
+                is_secret_file: true,
+                ..
+            }
+        ));
     }
 }

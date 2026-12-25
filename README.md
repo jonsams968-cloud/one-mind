@@ -20,11 +20,11 @@
 
 | Crate | Responsibility |
 | --- | --- |
-| `mind-core` | Pure domain logic (zero IO): Frontmatter/Schema validation, ETag, `onemind.toml` config, write routing, scope evaluation, temporal supersession, plaintext secret guard, deterministic token estimator & resume packer. |
+| `mind-core` | Pure domain logic (zero IO): Frontmatter/Schema validation, ETag, `onemind.toml` config, write routing, scope evaluation, temporal supersession, plaintext secret guard, CODEOWNERS & PR proposal governance, deterministic session consolidator, token estimator & resume packer. |
 | `mind-index` | Derived SQLite FTS5 + Frontmatter + `[[Wikilinks]]` graph index (`.onemind/index.db`), pagination cursors, full rebuild, and `notify` incremental watcher. |
-| `mind-sync` | `SyncBackend` trait, standard `GitBackend` (sharded commits, rebase, conflict isolation, proposal branches), `NoneBackend`, and `ArchiveBackend` extension point. |
-| `mind-secret` | Zero-exposure secret metadata (`mind_secret_list`) and M2 foundation for `SOPS + age` / `SecretBroker`. |
-| `mind-cli` | Single binary `onemind`: CLI subcommands (`init`, `mount`, `status`, `sync`, `resume`, `search`) and stdio MCP server (`onemind mcp`). |
+| `mind-sync` | `SyncBackend` trait, standard `GitBackend` (sharded commits, pre-commit secret guard, rebase, conflict isolation, proposal branches), `NoneBackend`, and `ArchiveBackend` extension point. |
+| `mind-secret` | Native Rust `SOPS + age` (AES-256-GCM + X25519) encrypted secret zone, zero-exposure metadata (`mind_secret_list`), and `SecretBroker` (`onemind run --secret ...` with streaming stdout/stderr redaction). |
+| `mind-cli` | Single binary `onemind`: CLI subcommands (`init`, `mount`, `status`, `sync`, `resume`, `search`, `secret`, `run`, `goal`, `consolidate`) and stdio MCP server (`onemind mcp`). |
 
 ## Specifications (SSOT)
 
@@ -52,6 +52,16 @@ onemind resume one-mind --max-tokens 4000 --config ./onemind.toml
 
 # Start stdio MCP Server
 onemind mcp --config ./onemind.toml
+
+# Initialize SOPS + age encrypted secret zone & run zero-exposure Secret Broker
+onemind secret init --vault team --generate-key ~/.config/onemind/age/keys.txt --install-hook
+onemind secret set --vault team api-key --purpose "Team API key" --from-env API_TOKEN
+onemind secret grant --vault team --recipient age1... --secret api-key
+onemind secret revoke --vault team --recipient age1... --secret api-key --rotate
+onemind run --secret secret://team/api-key -- ./scripts/call-api.sh
+
+# Consolidate fragmented sessions into reviewable Obsidian knowledge drafts
+onemind consolidate --since 7d --config ./onemind.toml
 ```
 
 ## License

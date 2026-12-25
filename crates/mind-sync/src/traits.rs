@@ -122,6 +122,12 @@ pub enum SyncError {
     PushRejected(String),
     #[error("unsupported operation: {0}")]
     Unsupported(String),
+    #[error("secret guard blocked commit of '{path}' (rule: {rule})")]
+    SecretGuardBlocked {
+        path: String,
+        rule: String,
+        is_secret_file: bool,
+    },
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 }

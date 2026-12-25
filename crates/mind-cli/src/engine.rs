@@ -7,6 +7,7 @@ use chrono::Utc;
 use mind_core::config::{OneMindConfig, VaultConfig, VaultKind};
 use mind_core::error::{ErrorCode, MindError, WarningCode};
 use mind_core::etag::{compute_etag, sha256_hex};
+use mind_core::governance::build_proposal_info;
 use mind_core::id::{
     format_adr_id, format_rfc3339_utc, parse_adr_number, session_ts_parts, slugify_title,
 };
@@ -21,7 +22,7 @@ use mind_core::scope::{
     ScopeAccess, ScopeOutcome, ToolKind, check_scope, is_private_path, is_secret_path,
     normalize_rel_path,
 };
-use mind_core::secret_guard::detect_plaintext_secret_in_slice;
+use mind_core::secret_guard::{detect_plaintext_secret, detect_plaintext_secret_in_slice};
 use mind_core::supersession::{
     JournalTargetUpdate, SupersessionJournal, SupersessionNode, prepare_supersession_targets,
     resolve_effective_target, validate_supersession_graph,
@@ -83,7 +84,7 @@ impl OneMindEngine {
             backend_factory: Arc::new(|name, push_conflict, prefix| {
                 create_backend(name, push_conflict, prefix)
             }),
-            key_checker: Arc::new(DefaultKeyChecker),
+            key_checker: Arc::new(DefaultKeyChecker::default()),
             indexes: HashMap::new(),
         }
     }
@@ -142,7 +143,7 @@ impl OneMindEngine {
             .collect()
     }
 
-    fn get_vault(&self, name: &str) -> Result<&VaultConfig, MindError> {
+    pub(crate) fn get_vault(&self, name: &str) -> Result<&VaultConfig, MindError> {
         self.config
             .vaults
             .iter()
@@ -155,7 +156,10 @@ impl OneMindEngine {
             })
     }
 
-    fn backend_for(&self, vault: &VaultConfig) -> Result<Box<dyn SyncBackend>, MindError> {
+    pub(crate) fn backend_for(
+        &self,
+        vault: &VaultConfig,
+    ) -> Result<Box<dyn SyncBackend>, MindError> {
         let name = vault.effective_backend(&self.config.sync);
         (self.backend_factory)(
             name,
@@ -170,7 +174,7 @@ impl OneMindEngine {
         })
     }
 
-    fn repo_ctx(&self, vault: &VaultConfig, model: &str) -> RepoCtx {
+    pub(crate) fn repo_ctx(&self, vault: &VaultConfig, model: &str) -> RepoCtx {
         RepoCtx {
             vault: VaultId(vault.name.clone()),
             path: PathBuf::from(&vault.path),
@@ -210,7 +214,10 @@ impl OneMindEngine {
         Ok(self.indexes.get_mut(vault_name).unwrap())
     }
 
-    fn enabled_vaults(&self, filter_vault: Option<&str>) -> Result<Vec<VaultConfig>, MindError> {
+    pub(crate) fn enabled_vaults(
+        &self,
+        filter_vault: Option<&str>,
+    ) -> Result<Vec<VaultConfig>, MindError> {
         if let Some(vn) = filter_vault {
             Ok(vec![self.get_vault(vn)?.clone()])
         } else {
@@ -1127,7 +1134,7 @@ impl OneMindEngine {
         }
 
         let backend = self.backend_for(&vault)?;
-        let _scope = check_scope(
+        let scope_outcome = check_scope(
             &vault,
             &rel_path,
             ScopeAccess::Write,
@@ -1338,22 +1345,65 @@ impl OneMindEngine {
 
         // Atomic write
         write_atomic(&target_abs, serialized.as_bytes())?;
-        if let Ok(idx) = self.ensure_index(&vault.name) {
-            let _ = idx.index_file(&rel_path);
-        }
 
-        // Sharded commit + push with retries
+        // Sharded commit + push with retries (or proposal branch when `proposal_required` matches)
         let op_id = random_op_id();
-        let commit_req = CommitRequest {
-            paths: vec![PathBuf::from(&rel_path)],
-            message: format!("handoff({project}): update checkpoint rev {revision}"),
-            op_id,
-            actor: ctx.actor.clone(),
+        let (committed, pending_sync, sync_state, proposal_branch, proposal_info) = if scope_outcome
+            == ScopeOutcome::ProposalRequired
+        {
+            let ts_br = Utc::now().format("%Y%m%d-%H%M").to_string();
+            let prop_br = format!(
+                "{}{}-{}",
+                self.config.sync.proposal_branch_prefix, envelope.author, ts_br
+            );
+            let commit_req = CommitRequest {
+                paths: vec![PathBuf::from(&rel_path)],
+                message: format!("proposal({project}): update handoff rev {revision}"),
+                op_id,
+                actor: ctx.actor.clone(),
+            };
+            let cb = backend
+                .commit_proposal(&ctx, &commit_req, &prop_br)
+                .map_err(map_proposal_sync_error)?;
+            let pending = !cb.pushed;
+            if pending {
+                push_warning(&mut warnings, WarningCode::WSyncPending);
+            }
+            let co = load_vault_codeowners(&vault_root);
+            let info = build_proposal_info(
+                project,
+                &format!("update handoff-{project} rev {revision}"),
+                &cb.name,
+                &vault.branch,
+                vault.remote.as_deref(),
+                vec![rel_path.clone()],
+                &envelope.author,
+                &envelope.author_model,
+                &handoff_fields.current_state,
+                co.as_deref(),
+            );
+            (
+                true,
+                pending,
+                if pending { "pending" } else { "clean" }.to_string(),
+                Some(cb.name),
+                Some(info),
+            )
+        } else {
+            if let Ok(idx) = self.ensure_index(&vault.name) {
+                let _ = idx.index_file(&rel_path);
+            }
+            let commit_req = CommitRequest {
+                paths: vec![PathBuf::from(&rel_path)],
+                message: format!("handoff({project}): update checkpoint rev {revision}"),
+                op_id,
+                actor: ctx.actor.clone(),
+            };
+            let (c, p, s) = self.commit_and_push(&*backend, &ctx, &commit_req, &mut warnings)?;
+            (c, p, s, None, None)
         };
-        let (committed, pending_sync, sync_state) =
-            self.commit_and_push(&*backend, &ctx, &commit_req, &mut warnings)?;
 
-        let data = json!({
+        let mut data = json!({
             "id": envelope.id,
             "vault": vault.name,
             "path": rel_path,
@@ -1369,6 +1419,12 @@ impl OneMindEngine {
             },
             "dry_run": false,
         });
+        if let Some(pb) = proposal_branch {
+            let map = data.as_object_mut().unwrap();
+            map.insert("proposal_branch".into(), json!(pb));
+            map.insert("merged".into(), json!(false));
+            map.insert("proposal".into(), json!(proposal_info));
+        }
 
         let env_json = ok_envelope(
             data,
@@ -1844,54 +1900,73 @@ impl OneMindEngine {
         }
         let short_title: String = title.chars().take(50).collect();
 
-        let (committed, pending_sync, sync_state, proposal_branch, merged) = if scope_outcome
-            == ScopeOutcome::ProposalRequired
-        {
-            let ts_br = Utc::now().format("%Y%m%d-%H%M").to_string();
-            let prop_br = format!(
-                "{}{}-{}",
-                self.config.sync.proposal_branch_prefix, actor, ts_br
-            );
-            let commit_req = CommitRequest {
-                paths: commit_paths,
-                message: format!("proposal({project}): {new_adr_id} {short_title}"),
-                op_id,
-                actor: ctx.actor.clone(),
-            };
-            let cb = backend
-                .commit_proposal(&ctx, &commit_req, &prop_br)
-                .map_err(|e| match e {
-                    SyncError::Unsupported(u) => MindError::new(ErrorCode::EProposalUnsupported, u),
-                    other => MindError::new(ErrorCode::EInternal, other.to_string()),
-                })?;
-            let pending = !cb.pushed;
-            if pending {
-                warnings.push(WarningCode::WSyncPending);
-            }
-            (
-                true,
-                pending,
-                if pending { "pending" } else { "clean" }.to_string(),
-                Some(cb.name),
-                false,
-            )
-        } else {
-            // Direct write: update local index now
-            if let Ok(idx) = self.ensure_index(&vault.name) {
-                let _ = idx.index_file(&new_rel_path);
-                for t in &prepared_targets {
-                    let _ = idx.index_file(&t.path);
+        let (committed, pending_sync, sync_state, proposal_branch, merged, proposal_info) =
+            if scope_outcome == ScopeOutcome::ProposalRequired {
+                let ts_br = Utc::now().format("%Y%m%d-%H%M").to_string();
+                let prop_br = format!(
+                    "{}{}-{}",
+                    self.config.sync.proposal_branch_prefix, actor, ts_br
+                );
+                let changed_str: Vec<String> = commit_paths
+                    .iter()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .collect();
+                let commit_req = CommitRequest {
+                    paths: commit_paths,
+                    message: format!("proposal({project}): {new_adr_id} {short_title}"),
+                    op_id,
+                    actor: ctx.actor.clone(),
+                };
+                let cb = backend
+                    .commit_proposal(&ctx, &commit_req, &prop_br)
+                    .map_err(map_proposal_sync_error)?;
+                let pending = !cb.pushed;
+                if pending {
+                    warnings.push(WarningCode::WSyncPending);
                 }
-            }
-            let commit_req = CommitRequest {
-                paths: commit_paths,
-                message: format!("decision({project}): {new_adr_id} {short_title}"),
-                op_id,
-                actor: ctx.actor.clone(),
+                let co = load_vault_codeowners(&vault_root);
+                let mut details = format!("Decision: {decision}");
+                if !supersedes.is_empty() {
+                    details.push_str(&format!("\nSupersedes: {}", supersedes.join(", ")));
+                }
+                let info = build_proposal_info(
+                    project,
+                    &format!("{new_adr_id} {short_title}"),
+                    &cb.name,
+                    &vault.branch,
+                    vault.remote.as_deref(),
+                    changed_str,
+                    &actor,
+                    &ctx.actor.model,
+                    &details,
+                    co.as_deref(),
+                );
+                (
+                    true,
+                    pending,
+                    if pending { "pending" } else { "clean" }.to_string(),
+                    Some(cb.name),
+                    false,
+                    Some(info),
+                )
+            } else {
+                // Direct write: update local index now
+                if let Ok(idx) = self.ensure_index(&vault.name) {
+                    let _ = idx.index_file(&new_rel_path);
+                    for t in &prepared_targets {
+                        let _ = idx.index_file(&t.path);
+                    }
+                }
+                let commit_req = CommitRequest {
+                    paths: commit_paths,
+                    message: format!("decision({project}): {new_adr_id} {short_title}"),
+                    op_id,
+                    actor: ctx.actor.clone(),
+                };
+                let (c, p, s) =
+                    self.commit_and_push(&*backend, &ctx, &commit_req, &mut warnings)?;
+                (c, p, s, None, true, None)
             };
-            let (c, p, s) = self.commit_and_push(&*backend, &ctx, &commit_req, &mut warnings)?;
-            (c, p, s, None, true)
-        };
 
         let sup_out: Vec<Value> = prepared_targets
             .iter()
@@ -1907,7 +1982,7 @@ impl OneMindEngine {
             })
             .collect();
 
-        let data = json!({
+        let mut data = json!({
             "decision": {
                 "id": new_adr_id,
                 "vault": vault.name,
@@ -1929,6 +2004,11 @@ impl OneMindEngine {
                 "conflict_branch": Value::Null,
             },
         });
+        if let Some(info) = proposal_info {
+            data.as_object_mut()
+                .unwrap()
+                .insert("proposal".into(), json!(info));
+        }
 
         let env_json = ok_envelope(
             data,
@@ -2058,7 +2138,7 @@ impl OneMindEngine {
     // -------------------------------------------------------------------------
     // Sync helpers (pull/isolate, commit+push with rebase retries, offline fallback)
     // -------------------------------------------------------------------------
-    fn pull_or_isolate(
+    pub(crate) fn pull_or_isolate(
         &self,
         backend: &dyn SyncBackend,
         ctx: &RepoCtx,
@@ -2106,7 +2186,7 @@ impl OneMindEngine {
         }
     }
 
-    fn commit_and_push(
+    pub(crate) fn commit_and_push(
         &self,
         backend: &dyn SyncBackend,
         ctx: &RepoCtx,
@@ -2123,6 +2203,21 @@ impl OneMindEngine {
             Err(SyncError::RuntimeUnavailable(_)) | Err(SyncError::NotARepo(_)) => {
                 push_warning(warnings, WarningCode::WSyncPending);
                 return Ok((false, true, "pending".to_string()));
+            }
+            Err(SyncError::SecretGuardBlocked {
+                path,
+                rule,
+                is_secret_file,
+            }) => {
+                return Err(MindError::new(
+                    if is_secret_file {
+                        ErrorCode::EPlaintextSecretValue
+                    } else {
+                        ErrorCode::EPlaintextSecret
+                    },
+                    format!("pre-commit secret guard blocked '{path}' (rule: {rule})"),
+                )
+                .with_hint("remove plaintext credentials or store them via `onemind secret set`"));
             }
             Err(e) => return Err(MindError::new(ErrorCode::EInternal, e.to_string())),
         };
@@ -2192,6 +2287,23 @@ impl OneMindEngine {
                     "error": e.to_string(),
                 }),
             };
+            // Non-destructive plaintext secret audit per MCP_CONTRACT §6.2 (reports W_PLAINTEXT_SECRET without editing files)
+            let mut plaintext_warnings = Vec::new();
+            let vroot = PathBuf::from(&v.path);
+            for rel in crate::m2::collect_vault_text_files(&vroot) {
+                if mind_core::scope::is_secret_path(&rel) {
+                    continue;
+                }
+                if let Ok(content) = fs::read_to_string(vroot.join(&rel))
+                    && let Some(rule) = detect_plaintext_secret(&content)
+                {
+                    plaintext_warnings.push(json!({
+                        "code": WarningCode::WPlaintextSecret.as_str(),
+                        "path": rel,
+                        "rule": rule,
+                    }));
+                }
+            }
             items.push(json!({
                 "name": v.name,
                 "kind": v.kind.as_str(),
@@ -2200,6 +2312,7 @@ impl OneMindEngine {
                 "indexed_docs": doc_count,
                 "validation_errors": err_count,
                 "error_details": errors,
+                "plaintext_secret_warnings": plaintext_warnings,
                 "sync": sync_status,
             }));
         }
@@ -2381,7 +2494,7 @@ fn merge_warnings(dst: &mut Vec<WarningCode>, src: Vec<WarningCode>) {
     }
 }
 
-fn schema_validation_error(errs: &[mind_core::error::ValidationError]) -> MindError {
+pub(crate) fn schema_validation_error(errs: &[mind_core::error::ValidationError]) -> MindError {
     let first_code = errs
         .first()
         .map(|e| e.code.as_str())
@@ -2393,6 +2506,39 @@ fn schema_validation_error(errs: &[mind_core::error::ValidationError]) -> MindEr
         .join("; ");
     MindError::new(ErrorCode::ESchemaInvalid, msg)
         .with_details(json!({ "validation_code": first_code }))
+}
+
+/// Read `CODEOWNERS` from standard Git repository locations (`CODEOWNERS`, `.github/CODEOWNERS`, `docs/CODEOWNERS`).
+pub(crate) fn load_vault_codeowners(vault_root: &Path) -> Option<String> {
+    for rel in ["CODEOWNERS", ".github/CODEOWNERS", "docs/CODEOWNERS"] {
+        let p = vault_root.join(rel);
+        if p.is_file()
+            && let Ok(s) = fs::read_to_string(&p)
+        {
+            return Some(s);
+        }
+    }
+    None
+}
+
+fn map_proposal_sync_error(e: SyncError) -> MindError {
+    match e {
+        SyncError::Unsupported(u) => MindError::new(ErrorCode::EProposalUnsupported, u),
+        SyncError::SecretGuardBlocked {
+            path,
+            rule,
+            is_secret_file,
+        } => MindError::new(
+            if is_secret_file {
+                ErrorCode::EPlaintextSecretValue
+            } else {
+                ErrorCode::EPlaintextSecret
+            },
+            format!("pre-commit secret guard blocked '{path}' (rule: {rule})"),
+        )
+        .with_hint("remove plaintext credentials or store them via `onemind secret set`"),
+        other => MindError::new(ErrorCode::EInternal, other.to_string()),
+    }
 }
 
 fn truncate_utf8(s: &str, max_bytes: usize) -> (String, bool) {
