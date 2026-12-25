@@ -4,13 +4,21 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Zero-exposure secret metadata and SOPS+age SecretBroker for One-Mind (M1 placeholder + M2 foundation)."
+description = "SOPS+age encrypted secret zone, zero-exposure metadata, and SecretBroker for One-Mind."
 
 [dependencies]
+aes-gcm.workspace = true
+age.workspace = true
+base64.workspace = true
+chrono = { workspace = true, features = ["clock"] }
 mind-core = { path = "../mind-core" }
+rand.workspace = true
+regex.workspace = true
 serde.workspace = true
 serde_yaml.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

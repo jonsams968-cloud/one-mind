@@ -1,12 +1,22 @@
+pub mod broker;
+pub mod crypto;
+pub mod keys;
+pub mod sops_config;
+
+use crate::crypto::extract_file_recipients;
+use crate::keys::local_public_keys;
+use crate::sops_config::SopsConfig;
 use mind_core::config::VaultKind;
 use mind_core::error::{ErrorCode, MindError, WarningCode};
 use mind_core::id::{is_valid_secret_name, parse_rfc3339_utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-pub use mind_core::secret_guard::{detect_plaintext_secret, detect_plaintext_secret_in_slice};
+pub use mind_core::secret_guard::{
+    detect_plaintext_secret, detect_plaintext_secret_in_slice, validate_encrypted_secret_yaml,
+};
 
 /// Zero-exposure secret metadata returned by `mind_secret_list`.
 /// By design, this type contains NO secret values and NO `ENC[...]` ciphertexts.
@@ -31,29 +41,56 @@ pub struct SecretListOutput {
     pub warnings: Vec<WarningCode>,
 }
 
-/// Checks whether a local age private key matches a Vault's `.sops.yaml` recipients
+/// Checks whether a local age private key matches a secret's authorized recipients
 /// WITHOUT decrypting any secret file.
 pub trait KeyAvailabilityChecker: Send + Sync {
     fn is_available(&self, vault_root: &Path, secret_path: &Path) -> bool;
 }
 
-/// M1 default checker: checks for configured local age key file without decrypting.
+/// Real M2 zero-decryption availability checker:
+/// Compares local age public keys (derived from `ONEMIND_AGE_KEY*` / `SOPS_AGE_KEY*` / default key files)
+/// against `sops.age[].recipient` (or `.sops.yaml` fallback) WITHOUT ever decrypting any payload.
 #[derive(Debug, Default, Clone)]
-pub struct DefaultKeyChecker;
+pub struct AgeKeyAvailabilityChecker {
+    pub explicit_key_file: Option<PathBuf>,
+}
 
-impl KeyAvailabilityChecker for DefaultKeyChecker {
-    fn is_available(&self, vault_root: &Path, _secret_path: &Path) -> bool {
-        // M1 placeholder: only reports true if `.sops.yaml` exists AND an age key env/file is present.
-        // Never opens or decrypts any secret payload.
-        if !vault_root.join(".sops.yaml").is_file() {
+impl AgeKeyAvailabilityChecker {
+    pub fn new(explicit_key_file: Option<PathBuf>) -> Self {
+        Self { explicit_key_file }
+    }
+}
+
+impl KeyAvailabilityChecker for AgeKeyAvailabilityChecker {
+    fn is_available(&self, vault_root: &Path, secret_path: &Path) -> bool {
+        let local_pubs = local_public_keys(self.explicit_key_file.as_deref());
+        if local_pubs.is_empty() {
             return false;
         }
-        if let Ok(path) = std::env::var("ONEMIND_AGE_KEY_FILE") {
-            return Path::new(&path).is_file();
+
+        // First check explicit recipients embedded in the file's `sops.age[]` header (no decryption!)
+        if let Ok(raw) = fs::read_to_string(secret_path) {
+            let file_recipients = extract_file_recipients(&raw);
+            if !file_recipients.is_empty() {
+                return file_recipients.iter().any(|r| local_pubs.contains(r));
+            }
+        }
+
+        // Fallback to `.sops.yaml` creation rule matching this path
+        if let Ok(sops_cfg) = SopsConfig::load_from_vault(vault_root)
+            && let Ok(rel) = secret_path.strip_prefix(vault_root)
+        {
+            let rel_posix = rel.to_string_lossy().replace('\\', "/");
+            if let Ok(recs) = sops_cfg.recipients_for_path(&rel_posix) {
+                return recs.iter().any(|r| local_pubs.contains(r));
+            }
         }
         false
     }
 }
+
+/// Backward-compatible alias for M1 callers.
+pub type DefaultKeyChecker = AgeKeyAvailabilityChecker;
 
 #[derive(Deserialize)]
 struct RawSecretFile {
@@ -122,6 +159,10 @@ pub fn list_vault_secrets(
             Ok(c) => c,
             Err(_) => continue,
         };
+        if content.contains("AGE-SECRET-KEY-1") {
+            warnings.push(WarningCode::WPlaintextSecret);
+            continue;
+        }
         let raw: RawSecretFile = match serde_yaml::from_str(&content) {
             Ok(r) => r,
             Err(_) => continue,
@@ -191,8 +232,13 @@ pub fn list_vault_secrets(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crypto::{
+        SecretFileMeta, decrypt_secret_file, encrypt_secret_file, reencrypt_secret_file,
+    };
+    use crate::keys::{generate_age_keypair, parse_identities_from_str, write_key_file_safely};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tempfile::TempDir;
+    use zeroize::Zeroizing;
 
     struct CountingChecker {
         calls: AtomicUsize,
@@ -214,20 +260,17 @@ mod tests {
             available: true,
         };
 
-        // Uninitialized returns initialized: false
         let out0 =
             list_vault_secrets("team", VaultKind::Team, dir.path(), false, &checker).unwrap();
         assert!(!out0.initialized);
         assert!(out0.secrets.is_empty());
 
-        // Valid encrypted fixture: returns metadata + key_names, NEVER ciphertext or plaintext
         fs::create_dir_all(dir.path().join("secrets")).unwrap();
         fs::write(
             dir.path().join("secrets/github-readonly.enc.yaml"),
             "handle: secret://team/github-readonly\npurpose: Read-only GitHub token\nowner: dick\nrotated_at: 2026-12-21T00:00:00Z\nformat: env\ndata:\n  GITHUB_TOKEN: ENC[AES256_GCM,data:abc,iv:def,tag:ghi,type:str]\n",
         )
         .unwrap();
-        // Plaintext secret value must be skipped & warned!
         fs::write(
             dir.path().join("secrets/bad-plain.enc.yaml"),
             "handle: secret://team/bad-plain\npurpose: Bad\nowner: dick\nrotated_at: 2026-12-21T00:00:00Z\nformat: env\ndata:\n  API_KEY: plaintext_oops_12345\n",
@@ -244,5 +287,107 @@ mod tests {
         let json = serde_json::to_string(&out1.secrets).unwrap();
         assert!(!json.contains("ENC["));
         assert!(!json.contains("plaintext_oops"));
+    }
+
+    #[test]
+    fn dual_member_sops_age_encrypt_grant_revoke_rotate_and_tamper_detection() {
+        let alice = generate_age_keypair();
+        let bob = generate_age_keypair();
+        let alice_ids = parse_identities_from_str(&alice.secret_key).unwrap();
+        let bob_ids = parse_identities_from_str(&bob.secret_key).unwrap();
+
+        let meta = SecretFileMeta {
+            handle: "secret://team/api-key".into(),
+            purpose: "Shared API key".into(),
+            owner: "alice".into(),
+            rotated_at: "2026-12-25T10:00:00Z".into(),
+            format: "env".into(),
+        };
+        let mut data = BTreeMap::new();
+        data.insert(
+            "API_TOKEN".into(),
+            Zeroizing::new("sk-topsecret-value-1234567890".to_string()),
+        );
+
+        // 1. Encrypt ONLY for Alice
+        let enc1 = encrypt_secret_file(
+            &meta,
+            &data,
+            std::slice::from_ref(&alice.public_key),
+            "2026-12-25T10:00:00Z",
+        )
+        .unwrap();
+        assert!(!enc1.contains("sk-topsecret-value"));
+        assert!(enc1.contains("ENC[AES256_GCM,"));
+        assert!(enc1.contains(&alice.public_key));
+
+        // Alice can decrypt, Bob CANNOT
+        let dec_a = decrypt_secret_file(&enc1, &alice_ids).unwrap();
+        assert_eq!(
+            dec_a.data.get("API_TOKEN").unwrap().as_str(),
+            "sk-topsecret-value-1234567890"
+        );
+        assert_eq!(
+            decrypt_secret_file(&enc1, &bob_ids).unwrap_err().code,
+            ErrorCode::EScopeDenied
+        );
+
+        // 2. Grant Bob
+        let enc2 = reencrypt_secret_file(
+            &enc1,
+            &alice_ids,
+            &[alice.public_key.clone(), bob.public_key.clone()],
+            false,
+            "2026-12-25T10:05:00Z",
+            None,
+        )
+        .unwrap();
+        let dec_b = decrypt_secret_file(&enc2, &bob_ids).unwrap();
+        assert_eq!(
+            dec_b.data.get("API_TOKEN").unwrap().as_str(),
+            "sk-topsecret-value-1234567890"
+        );
+
+        // 3. Revoke Bob + Rotate DEK
+        let enc3 = reencrypt_secret_file(
+            &enc2,
+            &alice_ids,
+            std::slice::from_ref(&alice.public_key),
+            true,
+            "2026-12-25T10:10:00Z",
+            None,
+        )
+        .unwrap();
+        assert!(!enc3.contains(&bob.public_key));
+        assert_eq!(
+            decrypt_secret_file(&enc3, &bob_ids).unwrap_err().code,
+            ErrorCode::EScopeDenied
+        );
+        let dec_a3 = decrypt_secret_file(&enc3, &alice_ids).unwrap();
+        assert_eq!(dec_a3.meta.rotated_at, "2026-12-25T10:10:00Z");
+        assert_eq!(
+            dec_a3.data.get("API_TOKEN").unwrap().as_str(),
+            "sk-topsecret-value-1234567890"
+        );
+
+        // 4. Tampering with metadata breaks SOPS MAC verification!
+        let tampered = enc3.replace("Shared API key", "Tampered purpose");
+        assert_eq!(
+            decrypt_secret_file(&tampered, &alice_ids).unwrap_err().code,
+            ErrorCode::ESchemaInvalid
+        );
+
+        // 5. Key file safety: refuses writing age private key inside vault directory
+        let tmp = TempDir::new().unwrap();
+        let vault = tmp.path().join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        let err = write_key_file_safely(
+            &vault.join("keys.txt"),
+            &alice,
+            std::slice::from_ref(&vault),
+            "2026-12-25T10:00:00Z",
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::EPlaintextSecret);
     }
 }
