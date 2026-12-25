@@ -34,7 +34,14 @@ fn guard_rules() -> &'static [GuardRule] {
             },
             GuardRule {
                 name: "aws_access_key",
-                regex: Regex::new(r"AKIA[0-9A-Z]{16}").unwrap(),
+                regex: Regex::new(r"(?:AKIA|ASIA)[0-9A-Z]{16}").unwrap(),
+            },
+            GuardRule {
+                name: "cloud_archive_secret",
+                regex: Regex::new(
+                    r#"(?i)(?:aws|r2|s3)[_-]?secret[_-]?access[_-]?key\s*[:=]\s*["']?[A-Za-z0-9+/=_-]{16,}"#,
+                )
+                .unwrap(),
             },
             GuardRule {
                 name: "slack_token",

@@ -1,6 +1,8 @@
+use crate::embedding::{DEFAULT_EMBEDDING_DIM, LOCAL_EMBEDDER_MODEL_ID};
 use crate::error::{ErrorCode, MindError};
-use crate::id::{is_valid_slug, is_valid_user_slug, is_valid_vault_name};
+use crate::id::{is_valid_secret_name, is_valid_slug, is_valid_user_slug, is_valid_vault_name};
 use crate::schema::DocType;
+use crate::secret_guard::detect_plaintext_secret;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -41,6 +43,137 @@ pub struct OneMindConfig {
     pub vaults: Vec<VaultConfig>,
     #[serde(default)]
     pub routing: RoutingConfig,
+    #[serde(default, skip_serializing_if = "is_default_embedding")]
+    pub embedding: EmbeddingConfig,
+    #[serde(default, skip_serializing_if = "is_default_archive")]
+    pub archive: ArchiveConfig,
+    #[serde(default, skip_serializing_if = "is_default_a2a")]
+    pub a2a: A2aConfig,
+}
+
+fn is_default_embedding(c: &EmbeddingConfig) -> bool {
+    c == &EmbeddingConfig::default()
+}
+fn is_default_archive(c: &ArchiveConfig) -> bool {
+    c == &ArchiveConfig::default()
+}
+fn is_default_a2a(c: &A2aConfig) -> bool {
+    c == &A2aConfig::default()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EmbeddingConfig {
+    #[serde(default = "default_embedding_provider")]
+    pub provider: String, // "local" | "disabled" | "external"
+    #[serde(default = "default_embedding_dim")]
+    pub dimensions: usize,
+    #[serde(default = "default_embedding_model")]
+    pub model: String,
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    #[serde(default = "default_rrf_k")]
+    pub rrf_k: u32,
+}
+
+impl Default for EmbeddingConfig {
+    fn default() -> Self {
+        Self {
+            provider: default_embedding_provider(),
+            dimensions: default_embedding_dim(),
+            model: default_embedding_model(),
+            endpoint: None,
+            rrf_k: default_rrf_k(),
+        }
+    }
+}
+
+/// Cold archive backend configuration (local / AWS S3 / Cloudflare R2 / MinIO).
+/// By security invariant, credentials MUST NEVER appear in `onemind.toml` — only
+/// environment variable names (`*_env`) or a One-Mind `secret://<vault>/<name>` handle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArchiveConfig {
+    #[serde(default = "default_archive_store")]
+    pub default_store: String, // "local" | "s3" | "r2"
+    #[serde(default = "default_archive_local_dir")]
+    pub local_dir: String,
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    #[serde(default = "default_archive_region")]
+    pub region: String,
+    #[serde(default)]
+    pub bucket: Option<String>,
+    #[serde(default = "default_archive_prefix")]
+    pub prefix: String,
+    #[serde(default = "default_true")]
+    pub path_style: bool,
+    #[serde(default = "default_archive_access_key_env")]
+    pub access_key_env: String,
+    #[serde(default = "default_archive_secret_key_env")]
+    pub secret_key_env: String,
+    #[serde(default)]
+    pub session_token_env: Option<String>,
+    #[serde(default)]
+    pub secret_handle: Option<String>,
+}
+
+impl Default for ArchiveConfig {
+    fn default() -> Self {
+        Self {
+            default_store: default_archive_store(),
+            local_dir: default_archive_local_dir(),
+            endpoint: None,
+            region: default_archive_region(),
+            bucket: None,
+            prefix: default_archive_prefix(),
+            path_style: true,
+            access_key_env: default_archive_access_key_env(),
+            secret_key_env: default_archive_secret_key_env(),
+            session_token_env: None,
+            secret_handle: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrustedA2aKey {
+    pub key_id: String,
+    #[serde(default)]
+    pub org_id: Option<String>,
+    pub public_key: String, // base64url / standard base64 / hex Ed25519 verifying key
+}
+
+/// Optional A2A-Link ecosystem interop configuration (100% optional; One-Mind runs standalone).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct A2aConfig {
+    #[serde(default = "default_a2a_node_bin")]
+    pub a2a_node_bin: String,
+    #[serde(default)]
+    pub state_dir: Option<String>,
+    #[serde(default)]
+    pub require_approval_for: Vec<String>,
+    #[serde(default)]
+    pub trusted_keys_file: Option<String>,
+    #[serde(default)]
+    pub trusted_keys: Vec<TrustedA2aKey>,
+    #[serde(default)]
+    pub audit_log_path: Option<String>,
+}
+
+impl Default for A2aConfig {
+    fn default() -> Self {
+        Self {
+            a2a_node_bin: default_a2a_node_bin(),
+            state_dir: None,
+            require_approval_for: Vec::new(),
+            trusted_keys_file: None,
+            trusted_keys: Vec::new(),
+            audit_log_path: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -207,6 +340,63 @@ fn default_read() -> Vec<String> {
 fn default_true() -> bool {
     true
 }
+fn default_embedding_provider() -> String {
+    "local".to_string()
+}
+fn default_embedding_dim() -> usize {
+    DEFAULT_EMBEDDING_DIM
+}
+fn default_embedding_model() -> String {
+    LOCAL_EMBEDDER_MODEL_ID.to_string()
+}
+fn default_rrf_k() -> u32 {
+    60
+}
+fn default_archive_store() -> String {
+    "local".to_string()
+}
+fn default_archive_local_dir() -> String {
+    "~/.onemind/archive".to_string()
+}
+fn default_archive_region() -> String {
+    "auto".to_string()
+}
+fn default_archive_prefix() -> String {
+    "transcripts/".to_string()
+}
+fn default_archive_access_key_env() -> String {
+    "ONEMIND_ARCHIVE_ACCESS_KEY_ID".to_string()
+}
+fn default_archive_secret_key_env() -> String {
+    "ONEMIND_ARCHIVE_SECRET_ACCESS_KEY".to_string()
+}
+fn default_a2a_node_bin() -> String {
+    "a2a-node".to_string()
+}
+
+fn is_valid_env_var_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_uppercase() || first == '_') {
+        return false;
+    }
+    if name.starts_with("AKIA") || name.starts_with("ASIA") {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+}
+
+fn is_valid_secret_handle(handle: &str) -> bool {
+    let Some(rest) = handle.strip_prefix("secret://") else {
+        return false;
+    };
+    let Some((vault, name)) = rest.split_once('/') else {
+        return false;
+    };
+    is_valid_vault_name(vault) && is_valid_secret_name(name)
+}
 
 /// Expand leading `~` or `~/` using the provided home directory string (pure, no env IO).
 pub fn expand_tilde(path: &str, home: Option<&str>) -> String {
@@ -342,6 +532,96 @@ pub fn parse_config(toml_str: &str, home: Option<&str>) -> Result<OneMindConfig,
                 format!("invalid project '{proj}' in routing rule"),
             ));
         }
+    }
+
+    // Validate [embedding]
+    if !matches!(
+        cfg.embedding.provider.as_str(),
+        "local" | "disabled" | "external"
+    ) {
+        return Err(MindError::new(
+            ErrorCode::EConfigInvalid,
+            format!(
+                "unknown embedding.provider '{}', expected local|disabled|external",
+                cfg.embedding.provider
+            ),
+        ));
+    }
+    if !(32..=2048).contains(&cfg.embedding.dimensions) {
+        return Err(MindError::new(
+            ErrorCode::EConfigInvalid,
+            "embedding.dimensions must be between 32 and 2048",
+        ));
+    }
+    if cfg.embedding.rrf_k == 0 {
+        return Err(MindError::new(
+            ErrorCode::EConfigInvalid,
+            "embedding.rrf_k must be >= 1",
+        ));
+    }
+
+    // Validate [archive] + enforce ZERO plaintext cloud credentials in onemind.toml
+    if !matches!(cfg.archive.default_store.as_str(), "local" | "s3" | "r2") {
+        return Err(MindError::new(
+            ErrorCode::EConfigInvalid,
+            format!(
+                "unknown archive.default_store '{}', expected local|s3|r2",
+                cfg.archive.default_store
+            ),
+        ));
+    }
+    cfg.archive.local_dir = expand_tilde(&cfg.archive.local_dir, home);
+    if !is_valid_env_var_name(&cfg.archive.access_key_env) {
+        return Err(MindError::new(
+            ErrorCode::EPlaintextSecret,
+            "archive.access_key_env must be an uppercase environment variable name (never a literal access key)",
+        ));
+    }
+    if !is_valid_env_var_name(&cfg.archive.secret_key_env) {
+        return Err(MindError::new(
+            ErrorCode::EPlaintextSecret,
+            "archive.secret_key_env must be an uppercase environment variable name (never a literal secret key)",
+        ));
+    }
+    if let Some(tok_env) = &cfg.archive.session_token_env
+        && !is_valid_env_var_name(tok_env)
+    {
+        return Err(MindError::new(
+            ErrorCode::EPlaintextSecret,
+            "archive.session_token_env must be an uppercase environment variable name",
+        ));
+    }
+    if let Some(handle) = &cfg.archive.secret_handle
+        && !is_valid_secret_handle(handle)
+    {
+        return Err(MindError::new(
+            ErrorCode::EConfigInvalid,
+            format!("invalid archive.secret_handle '{handle}'; expected secret://<vault>/<name>"),
+        ));
+    }
+    for field in [
+        cfg.archive.endpoint.as_deref().unwrap_or(""),
+        cfg.archive.bucket.as_deref().unwrap_or(""),
+        cfg.archive.prefix.as_str(),
+        cfg.archive.local_dir.as_str(),
+    ] {
+        if let Some(rule) = detect_plaintext_secret(field) {
+            return Err(MindError::new(
+                ErrorCode::EPlaintextSecret,
+                format!("plaintext credential detected in [archive] config ({rule})"),
+            ));
+        }
+    }
+
+    // Expand ~ in [a2a] paths
+    if let Some(sd) = &cfg.a2a.state_dir {
+        cfg.a2a.state_dir = Some(expand_tilde(sd, home));
+    }
+    if let Some(kf) = &cfg.a2a.trusted_keys_file {
+        cfg.a2a.trusted_keys_file = Some(expand_tilde(kf, home));
+    }
+    if let Some(ap) = &cfg.a2a.audit_log_path {
+        cfg.a2a.audit_log_path = Some(expand_tilde(ap, home));
     }
 
     Ok(cfg)

@@ -1,3 +1,6 @@
+use mind_core::embedding::{
+    Embedder, LocalSemanticEmbedder, blob_to_i8, i8_to_blob, quantize_i8, rrf_score,
+};
 use mind_core::error::{ErrorCode, MindError};
 use mind_core::etag::sha256_hex;
 use mind_core::id::has_known_id_prefix;
@@ -9,19 +12,23 @@ use mind_core::wikilink::{LinkCandidate, extract_all_links, is_restricted_target
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 use walkdir::WalkDir;
 
-const INDEX_SCHEMA_VERSION: &str = "1";
+const INDEX_SCHEMA_VERSION: &str = "2";
+const MIN_VECTOR_SIMILARITY: f32 = 0.14;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SearchMode {
     Fts,
     Graph,
+    Vector,
     Hybrid,
 }
 
@@ -30,6 +37,7 @@ impl SearchMode {
         match self {
             Self::Fts => "fts",
             Self::Graph => "graph",
+            Self::Vector => "vector",
             Self::Hybrid => "hybrid",
         }
     }
@@ -105,7 +113,23 @@ pub struct RebuildStats {
     pub links: usize,
 }
 
-/// Local derived SQLite FTS5 + Wikilinks graph index for a single Vault.
+struct VectorEntry {
+    rowid: i64,
+    doc_type: DocType,
+    project: Option<String>,
+    status: DocStatus,
+    has_errors: bool,
+    norm_f32: f32,
+}
+
+struct VectorCache {
+    fingerprint: String,
+    dim: usize,
+    entries: Vec<VectorEntry>,
+    data: Vec<i8>,
+}
+
+/// Local derived SQLite FTS5 + Wikilinks graph + local vector index for a single Vault.
 /// Stored at `<vault_root>/.onemind/index.db`, rebuildable from Markdown at any time.
 pub struct VaultIndex {
     vault_name: String,
@@ -113,14 +137,34 @@ pub struct VaultIndex {
     db_path: PathBuf,
     conn: Connection,
     mounted_vaults: HashSet<String>,
+    embedder: Option<Arc<dyn Embedder>>,
+    rrf_k: f64,
+    vector_cache: RefCell<Option<VectorCache>>,
 }
 
 impl VaultIndex {
-    /// Open or create `<vault_root>/.onemind/index.db`.
+    /// Open or create `<vault_root>/.onemind/index.db` with the built-in local semantic embedder.
     pub fn open(
         vault_name: impl Into<String>,
         vault_root: impl AsRef<Path>,
         mounted_vaults: HashSet<String>,
+    ) -> Result<Self, MindError> {
+        Self::open_with_embedder(
+            vault_name,
+            vault_root,
+            mounted_vaults,
+            Some(Arc::new(LocalSemanticEmbedder::default())),
+            60.0,
+        )
+    }
+
+    /// Open or create `<vault_root>/.onemind/index.db` with a custom pluggable `Embedder` and RRF `k`.
+    pub fn open_with_embedder(
+        vault_name: impl Into<String>,
+        vault_root: impl AsRef<Path>,
+        mounted_vaults: HashSet<String>,
+        embedder: Option<Arc<dyn Embedder>>,
+        rrf_k: f64,
     ) -> Result<Self, MindError> {
         let vault_name = vault_name.into();
         let vault_root = vault_root.as_ref().to_path_buf();
@@ -145,7 +189,14 @@ impl VaultIndex {
             db_path,
             conn,
             mounted_vaults,
+            embedder,
+            rrf_k: rrf_k.max(1.0),
+            vector_cache: RefCell::new(None),
         })
+    }
+
+    pub fn embedder_model_id(&self) -> Option<&str> {
+        self.embedder.as_deref().map(Embedder::model_id)
     }
 
     pub fn db_path(&self) -> &Path {
@@ -160,7 +211,7 @@ impl VaultIndex {
         &self.vault_name
     }
 
-    /// Check if index has never been built (empty meta or missing fingerprint).
+    /// Check if index has never been built, or if schema version / embedding model changed.
     pub fn is_empty_index(&self) -> bool {
         let fp: Option<String> = self
             .conn
@@ -171,7 +222,36 @@ impl VaultIndex {
             )
             .optional()
             .unwrap_or(None);
-        fp.is_none()
+        if fp.is_none() {
+            return true;
+        }
+        let ver: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'schema_version'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap_or(None);
+        if ver.as_deref() != Some(INDEX_SCHEMA_VERSION) {
+            return true;
+        }
+        if let Some(emb) = &self.embedder {
+            let model: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT value FROM meta WHERE key = 'embedding_model'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .unwrap_or(None);
+            if model.as_deref() != Some(emb.model_id()) {
+                return true;
+            }
+        }
+        false
     }
 
     pub fn fingerprint(&self) -> String {
@@ -195,10 +275,12 @@ impl VaultIndex {
             )
         })?;
 
+        self.vector_cache.borrow_mut().take();
         let tx = self.conn.transaction().map_err(idx_err)?;
         tx.execute_batch(
             "DELETE FROM docs;
              DELETE FROM docs_fts;
+             DELETE FROM doc_vectors;
              DELETE FROM links;
              DELETE FROM errors;",
         )
@@ -224,6 +306,12 @@ impl VaultIndex {
                 .prepare(
                     "INSERT INTO docs_fts (rowid, id, path, title, body, tags, cjk_tokens)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                )
+                .map_err(idx_err)?;
+            let mut insert_vec = tx
+                .prepare(
+                    "INSERT OR REPLACE INTO doc_vectors (rowid, dim, model, vec)
+                     VALUES (?1, ?2, ?3, ?4)",
                 )
                 .map_err(idx_err)?;
             let mut insert_err = tx
@@ -345,6 +433,27 @@ impl VaultIndex {
                                 ])
                                 .map_err(idx_err)?;
 
+                            if let Some(emb) = &self.embedder {
+                                let emb_text = build_embedding_text(
+                                    &note.envelope.title,
+                                    &summary_text,
+                                    &tags_text,
+                                    &note.body,
+                                );
+                                if let Ok(v) = emb.embed(&emb_text) {
+                                    let qv = quantize_i8(&v);
+                                    let blob = i8_to_blob(&qv);
+                                    insert_vec
+                                        .execute(params![
+                                            rowid,
+                                            emb.dimensions() as i64,
+                                            emb.model_id(),
+                                            blob,
+                                        ])
+                                        .map_err(idx_err)?;
+                                }
+                            }
+
                             candidates.push(LinkCandidate {
                                 vault: self.vault_name.clone(),
                                 id: note.envelope.id.clone(),
@@ -410,6 +519,16 @@ impl VaultIndex {
             params![INDEX_SCHEMA_VERSION],
         )
         .map_err(idx_err)?;
+        let emb_model = self
+            .embedder
+            .as_deref()
+            .map(Embedder::model_id)
+            .unwrap_or("disabled");
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('embedding_model', ?1)",
+            params![emb_model],
+        )
+        .map_err(idx_err)?;
 
         tx.commit().map_err(idx_err)?;
         Ok(stats)
@@ -455,7 +574,13 @@ impl VaultIndex {
         })?;
 
         let candidates = self.all_link_candidates()?;
+        self.vector_cache.borrow_mut().take();
         let tx = self.conn.transaction().map_err(idx_err)?;
+        tx.execute(
+            "DELETE FROM doc_vectors WHERE rowid IN (SELECT rowid FROM docs WHERE path = ?1)",
+            params![norm],
+        )
+        .map_err(idx_err)?;
         tx.execute("DELETE FROM docs WHERE path = ?1", params![norm])
             .map_err(idx_err)?;
         tx.execute("DELETE FROM docs_fts WHERE path = ?1", params![norm])
@@ -539,6 +664,25 @@ impl VaultIndex {
                 )
                 .map_err(idx_err)?;
 
+                if let Some(emb) = &self.embedder {
+                    let emb_text = build_embedding_text(
+                        &note.envelope.title,
+                        &summary_text,
+                        &tags_text,
+                        &note.body,
+                    );
+                    if let Ok(v) = emb.embed(&emb_text) {
+                        let qv = quantize_i8(&v);
+                        let blob = i8_to_blob(&qv);
+                        tx.execute(
+                            "INSERT OR REPLACE INTO doc_vectors (rowid, dim, model, vec)
+                             VALUES (?1, ?2, ?3, ?4)",
+                            params![rowid, emb.dimensions() as i64, emb.model_id(), blob],
+                        )
+                        .map_err(idx_err)?;
+                    }
+                }
+
                 let mut all_cands = candidates;
                 all_cands.retain(|c| c.path != norm);
                 all_cands.push(LinkCandidate {
@@ -592,7 +736,13 @@ impl VaultIndex {
     }
 
     pub fn remove_file(&mut self, rel_path: &str) -> Result<(), MindError> {
+        self.vector_cache.borrow_mut().take();
         let tx = self.conn.transaction().map_err(idx_err)?;
+        tx.execute(
+            "DELETE FROM doc_vectors WHERE rowid IN (SELECT rowid FROM docs WHERE path = ?1)",
+            params![rel_path],
+        )
+        .map_err(idx_err)?;
         tx.execute("DELETE FROM docs WHERE path = ?1", params![rel_path])
             .map_err(idx_err)?;
         tx.execute("DELETE FROM docs_fts WHERE path = ?1", params![rel_path])
@@ -864,13 +1014,225 @@ impl VaultIndex {
         Ok(out)
     }
 
-    /// Execute search (`fts`, `graph`, or `hybrid`) within this Vault.
+    /// Execute search (`fts`, `graph`, `vector`, or `hybrid` RRF) within this Vault.
     pub fn search(&self, q: &SearchQuery) -> Result<Vec<SearchHit>, MindError> {
         match q.mode {
             SearchMode::Fts => self.search_fts(q),
             SearchMode::Graph => self.search_graph(q),
+            SearchMode::Vector => self.search_vector(q),
             SearchMode::Hybrid => self.search_hybrid(q),
         }
+    }
+
+    fn ensure_vector_cache(&self) -> Result<(), MindError> {
+        let cur_fp = self.fingerprint();
+        {
+            let guard = self.vector_cache.borrow();
+            if let Some(cache) = guard.as_ref()
+                && cache.fingerprint == cur_fp
+            {
+                return Ok(());
+            }
+        }
+
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT d.rowid, d.doc_type, d.project, d.status, d.has_errors, v.dim, v.vec
+                 FROM doc_vectors v
+                 JOIN docs d ON d.rowid = v.rowid",
+            )
+            .map_err(idx_err)?;
+
+        let mut entries = Vec::new();
+        let mut data: Vec<i8> = Vec::new();
+        let mut expected_dim: usize = 0;
+
+        let rows = stmt
+            .query_map([], |r| {
+                let rowid: i64 = r.get(0)?;
+                let dt_str: String = r.get(1)?;
+                let project: Option<String> = r.get(2)?;
+                let status_str: String = r.get(3)?;
+                let has_errors: i64 = r.get(4)?;
+                let dim: i64 = r.get(5)?;
+                let blob: Vec<u8> = r.get(6)?;
+                Ok((rowid, dt_str, project, status_str, has_errors, dim, blob))
+            })
+            .map_err(idx_err)?;
+
+        for row in rows {
+            let (rowid, dt_str, project, status_str, has_errors, dim, blob) =
+                row.map_err(idx_err)?;
+            let dim_u = dim.max(0) as usize;
+            if dim_u == 0 || blob.len() != dim_u {
+                continue;
+            }
+            if expected_dim == 0 {
+                expected_dim = dim_u;
+            } else if expected_dim != dim_u {
+                continue;
+            }
+            let vec_i8 = blob_to_i8(&blob);
+            let norm_sq: i32 = vec_i8.iter().map(|&x| (x as i32) * (x as i32)).sum();
+            let norm_f32 = (norm_sq as f32).sqrt();
+            if norm_f32 <= 0.0 {
+                continue;
+            }
+            entries.push(VectorEntry {
+                rowid,
+                doc_type: parse_doc_type(&dt_str),
+                project,
+                status: parse_doc_status(&status_str),
+                has_errors: has_errors != 0,
+                norm_f32,
+            });
+            data.extend_from_slice(&vec_i8);
+        }
+
+        *self.vector_cache.borrow_mut() = Some(VectorCache {
+            fingerprint: cur_fp,
+            dim: expected_dim,
+            entries,
+            data,
+        });
+        Ok(())
+    }
+
+    fn search_vector(&self, q: &SearchQuery) -> Result<Vec<SearchHit>, MindError> {
+        let Some(emb) = &self.embedder else {
+            return Err(MindError::new(
+                ErrorCode::EBackendUnsupported,
+                "vector search is disabled (embedding.provider = 'disabled')",
+            )
+            .with_hint("set [embedding] provider = 'local' in onemind.toml"));
+        };
+        let q_vec_f32 = emb.embed(&q.query)?;
+        let q_i8 = quantize_i8(&q_vec_f32);
+        let q_norm_sq: i32 = q_i8.iter().map(|&x| (x as i32) * (x as i32)).sum();
+        let q_norm = (q_norm_sq as f32).sqrt();
+        if q_norm <= 0.0 {
+            return Ok(Vec::new());
+        }
+
+        self.ensure_vector_cache()?;
+        let guard = self.vector_cache.borrow();
+        let Some(cache) = guard.as_ref() else {
+            return Ok(Vec::new());
+        };
+        if cache.dim == 0 || cache.dim != q_i8.len() || cache.entries.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let dim = cache.dim;
+        let mut scored: Vec<(i64, f32)> = Vec::new();
+        for (i, entry) in cache.entries.iter().enumerate() {
+            if entry.has_errors {
+                continue;
+            }
+            if let Some(types) = &q.types
+                && !types.contains(&entry.doc_type)
+            {
+                continue;
+            }
+            if let Some(proj) = &q.project {
+                match entry.project.as_deref() {
+                    Some(p) if p == proj || p == "*" => {}
+                    _ => continue,
+                }
+            }
+            if !q.statuses.is_empty() && !q.statuses.contains(&entry.status) {
+                continue;
+            }
+
+            let slice = &cache.data[i * dim..(i + 1) * dim];
+            let mut dot: i32 = 0;
+            for (&a, &b) in slice.iter().zip(q_i8.iter()) {
+                dot += (a as i32) * (b as i32);
+            }
+            let sim = (dot as f32) / (entry.norm_f32 * q_norm);
+            if sim >= MIN_VECTOR_SIMILARITY {
+                scored.push((entry.rowid, sim));
+            }
+        }
+        drop(guard);
+
+        if scored.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let fetch_limit = (q.offset + q.limit).clamp(1, 500);
+        if scored.len() > fetch_limit {
+            scored.select_nth_unstable_by(fetch_limit, |a, b| {
+                b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+            });
+            scored.truncate(fetch_limit);
+        }
+        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+
+        let score_map: HashMap<i64, f32> = scored.iter().copied().collect();
+        let rowids: Vec<i64> = scored.iter().map(|(id, _)| *id).collect();
+        let ph: Vec<String> = (1..=rowids.len()).map(|i| format!("?{i}")).collect();
+        let sql = format!(
+            "SELECT rowid, id, doc_type, path, title, project, status, body, updated_at, etag
+             FROM docs WHERE has_errors = 0 AND rowid IN ({})",
+            ph.join(",")
+        );
+        let mut stmt = self.conn.prepare(&sql).map_err(idx_err)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(rowids.iter()), |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, String>(8)?,
+                    r.get::<_, String>(9)?,
+                ))
+            })
+            .map_err(idx_err)?;
+
+        let mut out = Vec::with_capacity(rowids.len());
+        for row in rows {
+            let (rowid, id, dt_str, path, title, project, status_str, body, updated_at, etag) =
+                row.map_err(idx_err)?;
+            if is_index_excluded(&path) {
+                continue;
+            }
+            let sim = score_map.get(&rowid).copied().unwrap_or(0.0);
+            let snippet = if q.snippet {
+                Some(make_snippet(&title, &body, &q.query))
+            } else {
+                None
+            };
+            out.push(SearchHit {
+                id,
+                doc_type: parse_doc_type(&dt_str),
+                vault: self.vault_name.clone(),
+                path,
+                title,
+                project,
+                status: parse_doc_status(&status_str),
+                snippet,
+                score: sim as f64,
+                updated_at,
+                etag,
+                matched_by: "vector".to_string(),
+            });
+        }
+
+        out.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(out)
     }
 
     fn search_fts(&self, q: &SearchQuery) -> Result<Vec<SearchHit>, MindError> {
@@ -1090,21 +1452,94 @@ impl VaultIndex {
         Ok(hits)
     }
 
+    /// Reciprocal Rank Fusion (RRF) hybrid search combining:
+    /// 1. SQLite FTS5 BM25 lexical ranking
+    /// 2. Local semantic vector cosine similarity ranking
+    /// 3. 1-hop `[[Wikilinks]]` graph neighbor expansion
     fn search_hybrid(&self, q: &SearchQuery) -> Result<Vec<SearchHit>, MindError> {
-        let fts_hits = self.search_fts(q)?;
-        let mut by_id: HashMap<String, SearchHit> = HashMap::new();
-        for mut h in fts_hits {
-            h.matched_by = "fts".to_string();
-            by_id.insert(h.id.clone(), h);
+        // 1. FTS5 channel (in hybrid mode, gracefully sanitize punctuation if raw FTS5 syntax fails)
+        let fts_hits = match self.search_fts(q) {
+            Ok(hits) => hits,
+            Err(e) if e.code == ErrorCode::EInvalidArgument => {
+                let sanitized = sanitize_natural_query_for_fts(&q.query);
+                if sanitized.is_empty() {
+                    Vec::new()
+                } else {
+                    let mut sq2 = q.clone();
+                    sq2.query = sanitized;
+                    self.search_fts(&sq2).unwrap_or_default()
+                }
+            }
+            Err(e) => return Err(e),
+        };
+
+        // 2. Vector semantic channel
+        let vec_hits = if self.embedder.is_some() {
+            let mut vq = q.clone();
+            vq.limit = (q.offset + q.limit).clamp(50, 200);
+            vq.offset = 0;
+            self.search_vector(&vq).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        // Accumulate RRF scores and track matched channels per document ID
+        struct RrfAcc {
+            hit: SearchHit,
+            rrf: f64,
+            from_fts: bool,
+            from_vec: bool,
+            from_graph: bool,
         }
 
-        // Batch-expand 1-hop neighbors of top FTS hits in 2 queries (no N+1)
-        let seed_scores: HashMap<String, f64> = by_id
-            .values()
-            .take(20)
-            .map(|h| (h.id.clone(), h.score))
+        let mut by_id: HashMap<String, RrfAcc> = HashMap::new();
+        let k = self.rrf_k;
+
+        for (rank_0, h) in fts_hits.into_iter().enumerate() {
+            let contrib = rrf_score(rank_0 + 1, k, 1.0);
+            let id = h.id.clone();
+            by_id.insert(
+                id,
+                RrfAcc {
+                    hit: h,
+                    rrf: contrib,
+                    from_fts: true,
+                    from_vec: false,
+                    from_graph: false,
+                },
+            );
+        }
+
+        for (rank_0, h) in vec_hits.into_iter().enumerate() {
+            let contrib = rrf_score(rank_0 + 1, k, 1.0);
+            if let Some(acc) = by_id.get_mut(&h.id) {
+                acc.rrf += contrib;
+                acc.from_vec = true;
+            } else {
+                let id = h.id.clone();
+                by_id.insert(
+                    id,
+                    RrfAcc {
+                        hit: h,
+                        rrf: contrib,
+                        from_fts: false,
+                        from_vec: true,
+                        from_graph: false,
+                    },
+                );
+            }
+        }
+
+        // 3. Batch-expand 1-hop Wikilinks neighbors of top RRF seeds (2 queries, zero N+1)
+        let mut seed_list: Vec<(String, f64)> = by_id
+            .iter()
+            .map(|(id, acc)| (id.clone(), acc.rrf))
             .collect();
-        if !seed_scores.is_empty() {
+        seed_list.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        seed_list.truncate(20);
+
+        if !seed_list.is_empty() {
+            let seed_scores: HashMap<String, f64> = seed_list.into_iter().collect();
             let seed_ids: Vec<String> = seed_scores.keys().cloned().collect();
             let ph: Vec<String> = (1..=seed_ids.len()).map(|i| format!("?{i}")).collect();
             let in_clause = ph.join(",");
@@ -1139,19 +1574,28 @@ impl VaultIndex {
                 "SELECT resolved_id, src_id FROM links WHERE status = 'resolved' AND resolved_id IN ({in_clause})"
             ))?;
 
-            let mut to_fetch: Vec<(String, f64)> = Vec::new();
-            for (nid, ps) in neighbor_parent_score {
+            let mut ranked_neighbors: Vec<(String, f64)> =
+                neighbor_parent_score.into_iter().collect();
+            ranked_neighbors.sort_by(|a, b| {
+                b.1.partial_cmp(&a.1)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+
+            let mut to_fetch: Vec<(String, usize)> = Vec::new();
+            for (rank_0, (nid, _)) in ranked_neighbors.into_iter().enumerate() {
+                let contrib = rrf_score(rank_0 + 1, k, 0.5);
                 if let Some(existing) = by_id.get_mut(&nid) {
-                    existing.matched_by = "hybrid".to_string();
-                    existing.score += ps * 0.25;
+                    existing.rrf += contrib;
+                    existing.from_graph = true;
                 } else {
-                    to_fetch.push((nid, ps));
+                    to_fetch.push((nid, rank_0 + 1));
                 }
             }
 
             if !to_fetch.is_empty() {
                 let fetch_ids: Vec<String> = to_fetch.iter().map(|(id, _)| id.clone()).collect();
-                let score_map: HashMap<String, f64> = to_fetch.into_iter().collect();
+                let rank_map: HashMap<String, usize> = to_fetch.into_iter().collect();
                 let ph2: Vec<String> = (1..=fetch_ids.len()).map(|i| format!("?{i}")).collect();
                 let sql = format!(
                     "SELECT id, doc_type, path, title, project, status, created_at, updated_at,
@@ -1167,42 +1611,69 @@ impl VaultIndex {
                     })
                     .map_err(idx_err)?;
                 for doc in rows.flatten() {
-                    if !matches_filters(&doc, q) {
+                    if is_index_excluded(&doc.path) || !matches_filters(&doc, q) {
                         continue;
                     }
-                    let ps = score_map.get(&doc.id).copied().unwrap_or(0.5);
+                    let rank_1 = rank_map.get(&doc.id).copied().unwrap_or(1);
+                    let contrib = rrf_score(rank_1, k, 0.5);
                     let snippet = if q.snippet {
                         Some(make_snippet(&doc.title, &doc.body, &q.query))
                     } else {
                         None
                     };
+                    let id = doc.id.clone();
                     by_id.insert(
-                        doc.id.clone(),
-                        SearchHit {
-                            id: doc.id,
-                            doc_type: doc.doc_type,
-                            vault: self.vault_name.clone(),
-                            path: doc.path,
-                            title: doc.title,
-                            project: doc.project,
-                            status: doc.status,
-                            snippet,
-                            score: ps * 0.5,
-                            updated_at: doc.updated_at,
-                            etag: doc.etag,
-                            matched_by: "graph".to_string(),
+                        id,
+                        RrfAcc {
+                            hit: SearchHit {
+                                id: doc.id,
+                                doc_type: doc.doc_type,
+                                vault: self.vault_name.clone(),
+                                path: doc.path,
+                                title: doc.title,
+                                project: doc.project,
+                                status: doc.status,
+                                snippet,
+                                score: contrib,
+                                updated_at: doc.updated_at,
+                                etag: doc.etag,
+                                matched_by: "graph".to_string(),
+                            },
+                            rrf: contrib,
+                            from_fts: false,
+                            from_vec: false,
+                            from_graph: true,
                         },
                     );
                 }
             }
         }
 
-        let mut out: Vec<SearchHit> = by_id.into_values().collect();
+        let mut out: Vec<SearchHit> = by_id
+            .into_values()
+            .map(|mut acc| {
+                let channels =
+                    u8::from(acc.from_fts) + u8::from(acc.from_vec) + u8::from(acc.from_graph);
+                acc.hit.matched_by = if channels >= 2 {
+                    "hybrid".to_string()
+                } else if acc.from_fts {
+                    "fts".to_string()
+                } else if acc.from_vec {
+                    "vector".to_string()
+                } else {
+                    "graph".to_string()
+                };
+                acc.hit.score = acc.rrf;
+                acc.hit
+            })
+            .collect();
+
         out.sort_by(|a, b| {
             b.score
                 .partial_cmp(&a.score)
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| b.updated_at.cmp(&a.updated_at))
+                .then_with(|| a.id.cmp(&b.id))
         });
         Ok(out)
     }
@@ -1330,6 +1801,13 @@ fn init_schema(conn: &Connection) -> Result<(), MindError> {
              tags,
              cjk_tokens,
              tokenize = 'unicode61'
+         );
+
+         CREATE TABLE IF NOT EXISTS doc_vectors (
+             rowid INTEGER PRIMARY KEY,
+             dim INTEGER NOT NULL,
+             model TEXT NOT NULL,
+             vec BLOB NOT NULL
          );
 
          CREATE TABLE IF NOT EXISTS links (
@@ -1556,6 +2034,23 @@ fn make_snippet(title: &str, body: &str, query: &str) -> String {
     }
 }
 
+fn build_embedding_text(title: &str, summary: &str, tags: &str, body: &str) -> String {
+    let body_cap: String = body.chars().take(4000).collect();
+    format!("{title}\n{summary}\n{tags}\n{body_cap}")
+}
+
+fn sanitize_natural_query_for_fts(query: &str) -> String {
+    let mut out = String::with_capacity(query.len());
+    for ch in query.chars() {
+        if ch.is_ascii_alphanumeric() || is_cjk(ch) {
+            out.push(ch);
+        } else {
+            out.push(' ');
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn escape_html(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -1664,5 +2159,95 @@ mod tests {
         let mut idx2 = VaultIndex::open("team", root, HashSet::from(["team".into()])).unwrap();
         let stats2 = idx2.rebuild_all().unwrap();
         assert_eq!(stats2.indexed, 2);
+    }
+
+    #[test]
+    fn vector_and_rrf_hybrid_semantic_recall_and_security_filters() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+
+        // English note about cold archive / R2 storage
+        write_note(
+            root,
+            "knowledge/cold-storage.md",
+            "---\nschema_version: 1\nid: know-cold-storage\ntype: knowledge\ntitle: Cloudflare R2 Cold Archive Design\nstatus: active\nproject: one-mind\ncreated_at: 2026-12-21T09:00:00Z\nupdated_at: 2026-12-21T09:00:00Z\nrevision: 1\nauthor: dick\nauthor_model: claude-opus-4-6\ntags: [r2, archive]\nslug: cold-storage\nsummary: Offload large raw transcripts to S3 compatible bucket with SHA-256 verification.\nconfidence: high\nsources: []\n---\n\nStore cold objects externally and write transcript_ref into session frontmatter.\n",
+        );
+        // Superseded note that MUST be filtered out by default
+        write_note(
+            root,
+            "knowledge/old-storage.md",
+            "---\nschema_version: 1\nid: know-old-storage\ntype: knowledge\ntitle: Legacy Cold Backup Storage\nstatus: superseded\nproject: one-mind\ncreated_at: 2026-12-20T09:00:00Z\nupdated_at: 2026-12-21T08:00:00Z\nrevision: 2\nauthor: dick\nauthor_model: claude-opus-4-6\ntags: [backup]\nslug: old-storage\nsummary: Outdated backup approach.\nconfidence: low\nsources: []\nsuperseded_by: know-cold-storage\nsuperseded_at: 2026-12-21T09:00:00Z\n---\n\nOld backup plan.\n",
+        );
+        // Secret & private files MUST NEVER be indexed into doc_vectors
+        write_note(
+            root,
+            "private/r2-diary.md",
+            "My private cold storage backup secret diary 备份冷存\n",
+        );
+        write_note(
+            root,
+            "secrets/r2-key.enc.yaml",
+            "handle: secret://team/r2-key\npurpose: R2 cold storage backup credentials\n",
+        );
+
+        let mut idx = VaultIndex::open("team", root, HashSet::from(["team".into()])).unwrap();
+        let stats = idx.rebuild_all().unwrap();
+        assert_eq!(stats.indexed, 2);
+
+        // Query in Chinese with ZERO literal word overlap against English note!
+        let vec_hits = idx
+            .search(&SearchQuery {
+                query: "对象存储备份和冷热分离".into(),
+                types: None,
+                project: None,
+                statuses: vec![DocStatus::Active],
+                limit: 10,
+                offset: 0,
+                mode: SearchMode::Vector,
+                depth: 1,
+                snippet: true,
+            })
+            .unwrap();
+        assert_eq!(vec_hits.len(), 1);
+        assert_eq!(vec_hits[0].id, "know-cold-storage");
+        assert_eq!(vec_hits[0].matched_by, "vector");
+
+        // Hybrid RRF mode also recalls it and excludes superseded/private/secrets
+        let hyb_hits = idx
+            .search(&SearchQuery {
+                query: "对象存储备份和冷热分离".into(),
+                types: None,
+                project: None,
+                statuses: vec![DocStatus::Active],
+                limit: 10,
+                offset: 0,
+                mode: SearchMode::Hybrid,
+                depth: 1,
+                snippet: true,
+            })
+            .unwrap();
+        assert_eq!(hyb_hits.len(), 1);
+        assert_eq!(hyb_hits[0].id, "know-cold-storage");
+
+        // Delete index.db and verify rebuild restores identical vector search recall
+        drop(idx);
+        fs::remove_file(root.join(".onemind/index.db")).unwrap();
+        let mut idx2 = VaultIndex::open("team", root, HashSet::from(["team".into()])).unwrap();
+        idx2.rebuild_all().unwrap();
+        let hyb_hits2 = idx2
+            .search(&SearchQuery {
+                query: "对象存储备份和冷热分离".into(),
+                types: None,
+                project: None,
+                statuses: vec![DocStatus::Active],
+                limit: 10,
+                offset: 0,
+                mode: SearchMode::Hybrid,
+                depth: 1,
+                snippet: true,
+            })
+            .unwrap();
+        assert_eq!(hyb_hits2.len(), 1);
+        assert_eq!(hyb_hits2[0].id, "know-cold-storage");
     }
 }
