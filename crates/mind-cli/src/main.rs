@@ -3,6 +3,10 @@ use clap::{Parser, Subcommand, ValueEnum};
 use mind_cli::engine::{OneMindEngine, init_vault_dir, mount_vault_in_config};
 use mind_cli::fs_util::{resolve_config_path, write_atomic};
 use mind_cli::m2::{ConsolidateRequest, WriteGoalRequest, parse_since_spec};
+use mind_cli::m3::{
+    A2aHandoffRequest, A2aReceiveRequest, ArchiveGetRequest, ArchivePutRequest,
+    ArchiveVerifyRequest, GatedSecretRunRequest,
+};
 use mind_cli::mcp::run_stdio_server;
 use mind_core::CONTRACT_VERSION;
 use mind_core::config::{VaultConfig, VaultKind, parse_config};
@@ -161,9 +165,9 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Search across federated Vaults (FTS5 / graph / hybrid)
+    /// Search across federated Vaults (FTS5 / graph / vector / hybrid RRF)
     Search {
-        /// Search query (FTS5 syntax or doc id/path in graph mode)
+        /// Search query (FTS5 syntax, natural language, or doc id/path in graph mode)
         query: String,
         /// Optional target Vault
         #[arg(long)]
@@ -174,7 +178,7 @@ enum Commands {
         /// Filter by project slug
         #[arg(long)]
         project: Option<String>,
-        /// Search mode: fts | graph | hybrid
+        /// Search mode: fts | graph | vector | hybrid
         #[arg(long, default_value = "fts")]
         mode: String,
         /// Graph traversal depth (1 or 2)
@@ -200,9 +204,31 @@ enum Commands {
         /// Explicit age private key file path (overrides env/default key discovery)
         #[arg(long = "key-file")]
         key_file: Option<PathBuf>,
+        /// Require a cryptographically verified A2A-Link approval / BoundedPreAuthorization before decrypting
+        #[arg(long = "require-a2a-approval")]
+        require_a2a_approval: bool,
+        /// Path to signed A2A-Link approval / BoundedPreAuthorization JSON credential
+        #[arg(long = "a2a-approval")]
+        a2a_approval: Option<PathBuf>,
+        /// Path to trusted Ed25519 verifying keys JSON (keyring, StaticGenesis, or PeerBundle)
+        #[arg(long = "a2a-trusted-keys")]
+        a2a_trusted_keys: Option<PathBuf>,
+        /// Path to append desensitized hash-chained secret execution audit log (JSONL)
+        #[arg(long = "a2a-audit-log")]
+        a2a_audit_log: Option<PathBuf>,
         /// Command and arguments to execute after `--`
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         cmd: Vec<String>,
+    },
+    /// Cold data archive for oversized raw transcripts & attachments (local / S3 / Cloudflare R2)
+    Archive {
+        #[command(subcommand)]
+        action: ArchiveCommands,
+    },
+    /// Decoupled A2A-Link ecosystem bridge (cross-device pointer handoff, receive, and audit chain)
+    A2a {
+        #[command(subcommand)]
+        action: A2aCommands,
     },
     /// Manage project goal alignment cards (`goals/<project>.md`) with proposal branch governance
     Goal {
@@ -401,6 +427,231 @@ enum SecretCommands {
         /// Scan only Git staged files (for use in `.git/hooks/pre-commit`)
         #[arg(long)]
         staged: bool,
+        /// Emit raw JSON output
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ArchiveCommands {
+    /// Upload a raw transcript or large attachment to cold storage (optionally attaching `transcript_ref` to a Session note)
+    Put {
+        /// Local file path to archive
+        file: PathBuf,
+        /// Explicit object key (defaults to `<prefix>/<project>/<YYYY-MM>/<filename>`)
+        #[arg(long)]
+        key: Option<String>,
+        /// Store backend override: local | s3 | r2
+        #[arg(long)]
+        store: Option<String>,
+        /// MIME content type
+        #[arg(long, default_value = "application/x-ndjson")]
+        content_type: String,
+        /// Associated project slug
+        #[arg(long)]
+        project: Option<String>,
+        /// Associated session ID
+        #[arg(long)]
+        session_id: Option<String>,
+        /// Vault name of an existing session note to backfill `transcript_ref`
+        #[arg(long)]
+        vault: Option<String>,
+        /// Vault-relative path of an existing session note (e.g. `sessions/2026-12/...md`) to backfill `transcript_ref`
+        #[arg(long)]
+        session_path: Option<String>,
+        /// Secret Broker handle (`secret://<vault>/<name>`) supplying S3/R2 credentials
+        #[arg(long)]
+        secret: Option<String>,
+        /// Explicit age private key file when resolving `--secret`
+        #[arg(long = "key-file")]
+        key_file: Option<PathBuf>,
+        /// Offline-first fallback: stage into local cold archive if S3/R2 endpoint is unreachable
+        #[arg(long)]
+        fallback_local: bool,
+        /// Do not auto-commit session frontmatter update
+        #[arg(long)]
+        no_commit: bool,
+        /// Emit raw JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Download an archived object with mandatory fail-closed SHA-256 verification
+    Get {
+        /// Target local file path to write verified bytes
+        #[arg(long)]
+        out: PathBuf,
+        /// Archive URI (`file://...`, `s3://bucket/key`, `r2://bucket/key`)
+        #[arg(long)]
+        uri: Option<String>,
+        /// Expected lowercase hex SHA-256 digest
+        #[arg(long)]
+        sha256: Option<String>,
+        /// Expected byte length
+        #[arg(long)]
+        bytes: Option<u64>,
+        /// Store backend override: local | s3 | r2
+        #[arg(long)]
+        store: Option<String>,
+        /// Read `transcript_ref` from a session note in this Vault
+        #[arg(long)]
+        vault: Option<String>,
+        /// Vault-relative path of the session note containing `transcript_ref`
+        #[arg(long)]
+        session_path: Option<String>,
+        /// Secret Broker handle supplying S3/R2 credentials
+        #[arg(long)]
+        secret: Option<String>,
+        /// Explicit age private key file when resolving `--secret`
+        #[arg(long = "key-file")]
+        key_file: Option<PathBuf>,
+        /// Emit raw JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify SHA-256 & byte integrity of archived object(s) (explicit ref or session `transcript_ref`s)
+    Verify {
+        /// Optional Vault filter (or paired with `--session-path`)
+        #[arg(long)]
+        vault: Option<String>,
+        /// Optional single session note path to verify
+        #[arg(long)]
+        session_path: Option<String>,
+        /// Optional explicit archive URI
+        #[arg(long)]
+        uri: Option<String>,
+        /// Expected lowercase hex SHA-256 (required with `--uri`)
+        #[arg(long)]
+        sha256: Option<String>,
+        /// Expected byte length (required with `--uri`)
+        #[arg(long)]
+        bytes: Option<u64>,
+        /// Store backend override: local | s3 | r2
+        #[arg(long)]
+        store: Option<String>,
+        /// Secret Broker handle supplying S3/R2 credentials
+        #[arg(long)]
+        secret: Option<String>,
+        /// Explicit age private key file when resolving `--secret`
+        #[arg(long = "key-file")]
+        key_file: Option<PathBuf>,
+        /// Emit raw JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// List objects in cold archive storage
+    List {
+        /// Optional key prefix filter
+        #[arg(long)]
+        prefix: Option<String>,
+        /// Store backend override: local | s3 | r2
+        #[arg(long)]
+        store: Option<String>,
+        /// Secret Broker handle supplying S3/R2 credentials
+        #[arg(long)]
+        secret: Option<String>,
+        /// Explicit age private key file when resolving `--secret`
+        #[arg(long = "key-file")]
+        key_file: Option<PathBuf>,
+        /// Emit raw JSON output
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum A2aCommands {
+    /// Sync latest handoff snapshot and generate a compact secret-free pointer packet (optionally via `a2a-node`)
+    Handoff {
+        /// Project slug
+        project: String,
+        /// Optional target Vault
+        #[arg(long)]
+        vault: Option<String>,
+        /// Optional file path to write the compact pointer JSON
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Bridge pointer delivery through `a2a-node call`
+        #[arg(long = "via-a2a-node")]
+        via_a2a_node: bool,
+        /// Override `a2a-node` executable path
+        #[arg(long = "a2a-bin")]
+        a2a_bin: Option<String>,
+        /// Override `a2a-node` state directory
+        #[arg(long = "a2a-state-dir")]
+        a2a_state_dir: Option<PathBuf>,
+        /// Capability ID for `a2a-node call`
+        #[arg(long)]
+        capability: Option<String>,
+        /// Operation name for `a2a-node call`
+        #[arg(long, default_value = "resource.read")]
+        operation: String,
+        /// Resource URI for `a2a-node call`
+        #[arg(long)]
+        resource: Option<String>,
+        /// Optional relay WebSocket URL for `a2a-node call`
+        #[arg(long)]
+        relay: Option<String>,
+        /// Optional peer org for `a2a-node call`
+        #[arg(long)]
+        peer: Option<String>,
+        /// Pass `--allow-insecure-loopback` to `a2a-node`
+        #[arg(long)]
+        allow_insecure_loopback: bool,
+        /// Emit raw JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Receive an A2A handoff pointer, pull matching commit/ETag, and run `mind_resume`
+    Receive {
+        /// Read pointer JSON from file
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// Inline pointer JSON string
+        #[arg(long)]
+        pointer: Option<String>,
+        /// Read pointer JSON from stdin
+        #[arg(long)]
+        stdin: bool,
+        /// Override target Vault name on receiving node
+        #[arg(long)]
+        vault: Option<String>,
+        /// Token budget for `mind_resume`
+        #[arg(long)]
+        max_tokens: Option<usize>,
+        /// Max recent sessions to include in `mind_resume`
+        #[arg(long, default_value_t = 5)]
+        session_limit: usize,
+        /// Optional focus topic for `mind_resume`
+        #[arg(long)]
+        focus: Option<String>,
+        /// Fail closed if exact pointer commit or ETag is not reached after pull
+        #[arg(long)]
+        strict_commit: bool,
+        /// Emit raw JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify the tamper-evident hash-chained secret execution audit ledger (and/or `a2a-node audit --verify`)
+    Audit {
+        /// Verify cryptographic hash chain and signatures
+        #[arg(long)]
+        verify: bool,
+        /// Path to local One-Mind A2A audit JSONL log
+        #[arg(long = "audit-log")]
+        audit_log: Option<PathBuf>,
+        /// Path to trusted Ed25519 verifying keys JSON
+        #[arg(long = "a2a-trusted-keys")]
+        a2a_trusted_keys: Option<PathBuf>,
+        /// Also invoke `a2a-node audit --verify`
+        #[arg(long = "via-a2a-node")]
+        via_a2a_node: bool,
+        /// Override `a2a-node` executable path
+        #[arg(long = "a2a-bin")]
+        a2a_bin: Option<String>,
+        /// Override `a2a-node` state directory
+        #[arg(long = "a2a-state-dir")]
+        a2a_state_dir: Option<PathBuf>,
         /// Emit raw JSON output
         #[arg(long)]
         json: bool,
@@ -1124,6 +1375,10 @@ fn run(cli: Cli) -> Result<u8, MindError> {
         Commands::Run {
             secrets,
             key_file,
+            require_a2a_approval,
+            a2a_approval,
+            a2a_trusted_keys,
+            a2a_audit_log,
             cmd,
         } => {
             let engine = load_engine(&cli)?;
@@ -1131,9 +1386,293 @@ fn run(cli: Cli) -> Result<u8, MindError> {
                 MindError::new(ErrorCode::EInvalidArgument, "missing command after `--`")
             })?;
             let args = cmd[1..].to_vec();
-            let res = engine.cli_run_with_secrets(secrets, key_file.as_deref(), program, &args)?;
+            let res = engine.cli_run_with_secrets_gated(GatedSecretRunRequest {
+                raw_handles: secrets.clone(),
+                explicit_key_file: key_file.clone(),
+                program: program.clone(),
+                args,
+                require_a2a_approval: *require_a2a_approval,
+                approval_file: a2a_approval.clone(),
+                trusted_keys_file: a2a_trusted_keys.clone(),
+                audit_log_path: a2a_audit_log.clone(),
+            })?;
             let code = (res.exit_code.clamp(0, 255)) as u8;
             Ok(code)
+        }
+        Commands::Archive { action } => {
+            let mut engine = load_engine(&cli)?;
+            match action {
+                ArchiveCommands::Put {
+                    file,
+                    key,
+                    store,
+                    content_type,
+                    project,
+                    session_id,
+                    vault,
+                    session_path,
+                    secret,
+                    key_file,
+                    fallback_local,
+                    no_commit,
+                    json: as_json,
+                } => {
+                    let attach_session = match (vault, session_path) {
+                        (Some(v), Some(p)) => Some((v.clone(), p.clone())),
+                        (None, None) => None,
+                        _ => {
+                            return Err(MindError::new(
+                                ErrorCode::EInvalidArgument,
+                                "--vault and --session-path must be provided together",
+                            ));
+                        }
+                    };
+                    let out = engine.cli_archive_put(ArchivePutRequest {
+                        file: file.clone(),
+                        key: key.clone(),
+                        store: store.clone(),
+                        content_type: content_type.clone(),
+                        project: project.clone(),
+                        session_id: session_id.clone(),
+                        attach_session,
+                        secret_handle: secret.clone(),
+                        key_file: key_file.clone(),
+                        fallback_local: *fallback_local,
+                        no_commit: *no_commit,
+                    })?;
+                    if *as_json {
+                        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+                    } else {
+                        println!(
+                            "Archived to {} ({} bytes, sha256={})",
+                            out["ref"]["uri"].as_str().unwrap_or(""),
+                            out["ref"]["bytes"].as_u64().unwrap_or(0),
+                            out["ref"]["sha256"].as_str().unwrap_or(""),
+                        );
+                    }
+                }
+                ArchiveCommands::Get {
+                    out: out_path,
+                    uri,
+                    sha256,
+                    bytes,
+                    store,
+                    vault,
+                    session_path,
+                    secret,
+                    key_file,
+                    json: as_json,
+                } => {
+                    let from_session = match (vault, session_path) {
+                        (Some(v), Some(p)) => Some((v.clone(), p.clone())),
+                        (None, None) => None,
+                        _ => {
+                            return Err(MindError::new(
+                                ErrorCode::EInvalidArgument,
+                                "--vault and --session-path must be provided together",
+                            ));
+                        }
+                    };
+                    let out = engine.cli_archive_get(ArchiveGetRequest {
+                        uri: uri.clone(),
+                        sha256: sha256.clone(),
+                        bytes: *bytes,
+                        store: store.clone(),
+                        from_session,
+                        out_path: out_path.clone(),
+                        secret_handle: secret.clone(),
+                        key_file: key_file.clone(),
+                    })?;
+                    if *as_json {
+                        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+                    } else {
+                        println!(
+                            "Fetched & verified {} -> {} ({} bytes)",
+                            out["ref"]["uri"].as_str().unwrap_or(""),
+                            out["out_path"].as_str().unwrap_or(""),
+                            out["bytes_written"].as_u64().unwrap_or(0),
+                        );
+                    }
+                }
+                ArchiveCommands::Verify {
+                    vault,
+                    session_path,
+                    uri,
+                    sha256,
+                    bytes,
+                    store,
+                    secret,
+                    key_file,
+                    json: as_json,
+                } => {
+                    let out = engine.cli_archive_verify(ArchiveVerifyRequest {
+                        vault: vault.clone(),
+                        session_path: session_path.clone(),
+                        uri: uri.clone(),
+                        sha256: sha256.clone(),
+                        bytes: *bytes,
+                        store: store.clone(),
+                        secret_handle: secret.clone(),
+                        key_file: key_file.clone(),
+                    })?;
+                    if *as_json {
+                        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+                    } else {
+                        println!(
+                            "Verified {} archived object(s) cleanly (SHA-256 OK)",
+                            out["verified_count"].as_u64().unwrap_or(0)
+                        );
+                    }
+                }
+                ArchiveCommands::List {
+                    prefix,
+                    store,
+                    secret,
+                    key_file,
+                    json: as_json,
+                } => {
+                    let out = engine.cli_archive_list(
+                        store.as_deref(),
+                        prefix.as_deref(),
+                        secret.as_deref(),
+                        key_file.as_deref(),
+                    )?;
+                    if *as_json {
+                        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+                    } else if let Some(objs) = out["objects"].as_array() {
+                        for o in objs {
+                            println!(
+                                "- {} ({} bytes) {}",
+                                o["key"].as_str().unwrap_or(""),
+                                o["bytes"].as_u64().unwrap_or(0),
+                                o["uri"].as_str().unwrap_or(""),
+                            );
+                        }
+                    }
+                }
+            }
+            Ok(0)
+        }
+        Commands::A2a { action } => {
+            let mut engine = load_engine(&cli)?;
+            match action {
+                A2aCommands::Handoff {
+                    project,
+                    vault,
+                    out: out_file,
+                    via_a2a_node,
+                    a2a_bin,
+                    a2a_state_dir,
+                    capability,
+                    operation,
+                    resource,
+                    relay,
+                    peer,
+                    allow_insecure_loopback,
+                    json: as_json,
+                } => {
+                    let out = engine.cli_a2a_handoff(A2aHandoffRequest {
+                        project: project.clone(),
+                        vault: vault.clone(),
+                        out_file: out_file.clone(),
+                        via_a2a_node: *via_a2a_node,
+                        a2a_bin: a2a_bin.clone(),
+                        a2a_state_dir: a2a_state_dir.clone(),
+                        capability: capability.clone(),
+                        operation: operation.clone(),
+                        resource: resource.clone(),
+                        relay: relay.clone(),
+                        peer: peer.clone(),
+                        allow_insecure_loopback: *allow_insecure_loopback,
+                    })?;
+                    if *as_json {
+                        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+                    } else {
+                        println!("{}", serde_json::to_string_pretty(&out["pointer"]).unwrap());
+                    }
+                }
+                A2aCommands::Receive {
+                    file,
+                    pointer,
+                    stdin: from_stdin,
+                    vault,
+                    max_tokens,
+                    session_limit,
+                    focus,
+                    strict_commit,
+                    json: as_json,
+                } => {
+                    let ptr_json = if let Some(f) = file {
+                        fs::read_to_string(f).map_err(|e| {
+                            MindError::new(
+                                ErrorCode::ENotFound,
+                                format!("failed to read pointer file '{}': {e}", f.display()),
+                            )
+                        })?
+                    } else if let Some(p) = pointer {
+                        p.clone()
+                    } else if *from_stdin {
+                        let mut buf = String::new();
+                        std::io::stdin().read_to_string(&mut buf).map_err(|e| {
+                            MindError::new(
+                                ErrorCode::EInternal,
+                                format!("failed to read pointer from stdin: {e}"),
+                            )
+                        })?;
+                        buf
+                    } else {
+                        return Err(MindError::new(
+                            ErrorCode::EInvalidArgument,
+                            "provide --file <path>, --pointer <json>, or --stdin",
+                        ));
+                    };
+
+                    let out = engine.cli_a2a_receive(A2aReceiveRequest {
+                        pointer_json: ptr_json,
+                        vault_override: vault.clone(),
+                        max_tokens: *max_tokens,
+                        session_limit: *session_limit,
+                        focus: focus.clone(),
+                        strict_commit: *strict_commit,
+                    })?;
+                    if *as_json {
+                        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+                    } else {
+                        println!("{}", out["resume"]["data"]["pack"].as_str().unwrap_or(""));
+                    }
+                }
+                A2aCommands::Audit {
+                    verify,
+                    audit_log,
+                    a2a_trusted_keys,
+                    via_a2a_node,
+                    a2a_bin,
+                    a2a_state_dir,
+                    json: as_json,
+                } => {
+                    let out = engine.cli_a2a_audit(
+                        *verify,
+                        audit_log.as_deref(),
+                        a2a_trusted_keys.as_deref(),
+                        *via_a2a_node,
+                        a2a_bin.as_deref(),
+                        a2a_state_dir.as_deref(),
+                    )?;
+                    if *as_json {
+                        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+                    } else if let Some(loc) = out.get("local_audit").filter(|v| !v.is_null()) {
+                        println!(
+                            "Audit chain verified={}: {} event(s), last_hash={}",
+                            loc["verified"].as_bool().unwrap_or(false),
+                            loc["events"].as_u64().unwrap_or(0),
+                            loc["last_event_hash"].as_str().unwrap_or("none"),
+                        );
+                    } else {
+                        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+                    }
+                }
+            }
+            Ok(0)
         }
         Commands::Goal { action } => {
             let mut engine = load_engine(&cli)?;

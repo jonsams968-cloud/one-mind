@@ -1,0 +1,23 @@
+[package]
+name = "mind-a2a"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Transport-agnostic A2A-Link ecosystem bridge for One-Mind: compact handoff pointers, Ed25519/JCS approval verification, verifiable audit chain, and optional a2a-node CLI bridge."
+
+[dependencies]
+base64.workspace = true
+chrono = { workspace = true, features = ["clock"] }
+ed25519-dalek.workspace = true
+mind-core = { path = "../mind-core" }
+rand.workspace = true
+serde.workspace = true
+serde_jcs.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
