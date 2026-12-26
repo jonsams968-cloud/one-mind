@@ -1,0 +1,203 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag name (must start with v, e.g. v0.2.0)"
+        required: true
+        type: string
+  pull_request:
+    paths:
+      - ".github/workflows/release.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build (${{ matrix.artifact_arch }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            artifact_arch: linux-x86_64
+            archive: tar.gz
+            cross: false
+          - os: ubuntu-latest
+            target: aarch64-unknown-linux-gnu
+            artifact_arch: linux-aarch64
+            archive: tar.gz
+            cross: true
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact_arch: windows-x86_64
+            archive: zip
+            cross: false
+          - os: macos-15
+            target: aarch64-apple-darwin
+            artifact_arch: macos-arm64
+            archive: tar.gz
+            cross: false
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            artifact_arch: macos-x86_64
+            archive: tar.gz
+            cross: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install aarch64 cross-compiler
+        if: matrix.cross
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu \
+            libc6-dev-arm64-cross \
+            linux-libc-dev-arm64-cross
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: release-${{ matrix.target }}
+
+      - name: Build release binary (native)
+        if: ${{ !matrix.cross }}
+        run: cargo build --release --locked --target "${{ matrix.target }}" --bin onemind
+
+      - name: Build release binary (cross)
+        if: matrix.cross
+        env:
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          CXX_aarch64_unknown_linux_gnu: aarch64-linux-gnu-g++
+          AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: cargo build --release --locked --target "${{ matrix.target }}" --bin onemind
+
+      - name: Smoke check native release binary
+        if: ${{ !matrix.cross }}
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          EXT=""
+          if [ "${{ matrix.archive }}" = "zip" ]; then EXT=".exe"; fi
+          "target/${TARGET}/release/onemind${EXT}" --version
+
+      - name: Package release archive (tar.gz)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          SHORT_SHA: ${{ github.sha }}
+          TARGET: ${{ matrix.target }}
+          ARCH: ${{ matrix.artifact_arch }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            TAG="pr-${SHORT_SHA:0:7}"
+          else
+            TAG="${INPUT_TAG:-$REF_NAME}"
+            if [[ "$TAG" != v* ]]; then
+              echo "Release tag must start with 'v' (got '$TAG')" >&2
+              exit 1
+            fi
+          fi
+          STAGE="stage/onemind-${TAG}-${ARCH}"
+          mkdir -p "$STAGE" dist
+          cp "target/${TARGET}/release/onemind" "$STAGE/onemind"
+          cp README.md LICENSE-MIT LICENSE-APACHE "$STAGE/"
+          cp -r spec "$STAGE/spec"
+          chmod 0755 "$STAGE/onemind"
+          tar -C stage -czf "dist/onemind-${TAG}-${ARCH}.tar.gz" "onemind-${TAG}-${ARCH}"
+
+      - name: Package release archive (zip)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          SHORT_SHA: ${{ github.sha }}
+          TARGET: ${{ matrix.target }}
+          ARCH: ${{ matrix.artifact_arch }}
+        run: |
+          if ($env:EVENT_NAME -eq "pull_request") {
+            $tag = "pr-$($env:SHORT_SHA.Substring(0, 7))"
+          } else {
+            $tag = if ($env:INPUT_TAG) { $env:INPUT_TAG } else { $env:REF_NAME }
+            if (-not $tag.StartsWith("v")) {
+              Write-Error "Release tag must start with 'v' (got '$tag')"
+              exit 1
+            }
+          }
+          $stage = "stage/onemind-$tag-$($env:ARCH)"
+          New-Item -ItemType Directory -Force -Path $stage, dist | Out-Null
+          Copy-Item "target/$($env:TARGET)/release/onemind.exe" "$stage/onemind.exe"
+          Copy-Item README.md, LICENSE-MIT, LICENSE-APACHE "$stage/"
+          Copy-Item -Recurse spec "$stage/spec"
+          Compress-Archive -Path $stage -DestinationPath "dist/onemind-$tag-$($env:ARCH).zip" -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: onemind-${{ matrix.artifact_arch }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [build]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd dist
+          shopt -s nullglob
+          files=(./*.tar.gz ./*.zip)
+          sha256sum "${files[@]}" | sed 's|^\([0-9a-f]*\)  \./|\1  |' > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          TAG="${INPUT_TAG:-$REF_NAME}"
+          if [[ "$TAG" != v* ]]; then
+            echo "Release tag must start with 'v' (got '$TAG')" >&2
+            exit 1
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --target "$TARGET_SHA" \
+              --title "One-Mind $TAG" \
+              --generate-notes
+          fi
